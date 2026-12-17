@@ -15,8 +15,9 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 	if vm.UpdatableOnly {
 		title += " [업데이트 가능만]"
 	}
-	DrawBox(screen, left.X, left.Y, left.W, left.H, title, theme.BorderActive, theme.SectionTitle)
-	DrawBox(screen, right.X, right.Y, right.W, right.H, "상세 정보 (Preview Pane)", theme.Border, theme.SectionTitle)
+	leftBorder, rightBorder := paneBorders(vm, theme)
+	DrawBox(screen, left.X, left.Y, left.W, left.H, title, leftBorder, theme.SectionTitle)
+	DrawBox(screen, right.X, right.Y, right.W, right.H, "상세 정보 (Preview Pane)", rightBorder, theme.SectionTitle)
 
 	innerX := left.X + 1
 	innerW := left.W - 2

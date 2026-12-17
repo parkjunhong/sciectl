@@ -1,6 +1,13 @@
 package ui
 
-import "github.com/gdamore/tcell/v2"
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/gdamore/tcell/v2"
+	"github.com/parkjunhong/sciectl/src/internal/config"
+)
 
 func renderConfirmModal(screen tcell.Screen, screenW, screenH int, vm *ViewModel, theme Theme) {
 	mw := 72
@@ -36,4 +43,190 @@ func renderConfirmModal(screen tcell.Screen, screenW, screenH int, vm *ViewModel
 
 	footerY := my + mh - 2
 	DrawText(screen, innerX, footerY, innerW, " [Enter / y] 실행 확정    [Esc / n] 취소", theme.BadgeUpdate)
+}
+
+func renderQuitModal(screen tcell.Screen, screenW, screenH int, theme Theme) {
+	mw := 48
+	if mw > screenW-4 {
+		mw = screenW - 4
+	}
+	mh := 7
+	if mw < 24 || screenH < 8 {
+		return
+	}
+	mx := (screenW - mw) / 2
+	my := (screenH - mh) / 2
+
+	FillRect(screen, mx, my, mw, mh, theme.ModalBg)
+	DrawBox(screen, mx, my, mw, mh, "종료 확인", theme.BadgeUpdate, theme.BadgeUpdate)
+	DrawText(screen, mx+3, my+2, mw-6, "sciectl TUI 대시보드를 종료하시겠습니까?", theme.ModalBg)
+	DrawText(screen, mx+3, my+4, mw-6, "[y / Enter] 종료     [n / Esc] 취소", theme.SectionTitle)
+}
+
+func renderIssuesModal(screen tcell.Screen, screenW, screenH int, theme Theme) {
+	mw := 74
+	if mw > screenW-4 {
+		mw = screenW - 4
+	}
+	mh := 11
+	if mw < 28 || screenH < 10 {
+		return
+	}
+	mx := (screenW - mw) / 2
+	my := (screenH - mh) / 2
+
+	FillRect(screen, mx, my, mw, mh, theme.ModalBg)
+	DrawBox(screen, mx, my, mw, mh, "🐛 이슈 제보 및 개선 요청 (Issues)", theme.BadgeError, theme.BadgeError)
+
+	lines := []string{
+		"sciectl 버그 제보 및 기능 제안은 아래 GitHub 저장소 Issues에 등록해 주세요.",
+		"",
+		"GitHub Issues : https://github.com/parkjunhong/sciectl/issues",
+		"Documentation : https://github.com/parkjunhong/sciectl#readme",
+		"Maintainer    : " + config.AuthorEmail,
+	}
+	for i, l := range lines {
+		DrawText(screen, mx+2, my+2+i, mw-4, l, theme.ModalBg)
+	}
+	DrawText(screen, mx+2, my+mh-2, mw-4, "[c] Issues URL 복사   [Esc / Enter] 닫기", theme.Muted)
+}
+
+func renderProgressModal(screen tcell.Screen, screenW, screenH int, vm *ViewModel, theme Theme) {
+	mw := minInt(screenW-6, 94)
+	mh := minInt(screenH-4, 26)
+	if mw < 34 {
+		mw = maxInt(20, screenW-2)
+	}
+	if mh < 12 {
+		mh = maxInt(8, screenH-2)
+	}
+	mx := (screenW - mw) / 2
+	my := (screenH - mh) / 2
+
+	pm := vm.ProgressModal
+	frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+
+	elapsed := 0.0
+	if !pm.StartedAt.IsZero() {
+		endTS := vm.Now
+		if !pm.Active && !pm.FinishedAt.IsZero() {
+			endTS = pm.FinishedAt
+		}
+		if endTS.IsZero() {
+			endTS = time.Now()
+		}
+		elapsed = endTS.Sub(pm.StartedAt).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+	}
+
+	baseTitle := pm.Title
+	if baseTitle == "" {
+		baseTitle = "작업 실행"
+	}
+	var boxTitle string
+	borderStyle := theme.BorderActive
+	titleStyle := theme.ModalTitle
+	switch {
+	case pm.Active:
+		boxTitle = fmt.Sprintf("%s %s 진행 중... (%.1fs)", frame, baseTitle, elapsed)
+		borderStyle = theme.BadgeUpdate
+		titleStyle = theme.BadgeUpdate
+	case pm.Success:
+		boxTitle = fmt.Sprintf("✅ %s 완료 (%.1fs)", baseTitle, elapsed)
+		borderStyle = theme.BadgeOK
+		titleStyle = theme.BadgeOK
+	default:
+		boxTitle = fmt.Sprintf("❌ %s 오류 (%.1fs)", baseTitle, elapsed)
+		borderStyle = theme.BadgeError
+		titleStyle = theme.BadgeError
+	}
+
+	FillRect(screen, mx, my, mw, mh, theme.ModalBg)
+	DrawBox(screen, mx, my, mw, mh, boxTitle, borderStyle, titleStyle)
+
+	innerX := mx + 2
+	innerW := mw - 4
+	if innerW < 10 {
+		return
+	}
+
+	// Progress bar + current item label
+	barW := minInt(34, maxInt(12, innerW-24))
+	barText := BuildProgressBar(barW, pm.Completed, pm.Total, vm.SpinnerFrame)
+	if !pm.Active {
+		if pm.Success {
+			if pm.Total > 0 {
+				barText = BuildProgressBar(barW, pm.Total, pm.Total, vm.SpinnerFrame)
+			} else {
+				barText = fmt.Sprintf("[%s] 100%% 완료", strings.Repeat("█", barW))
+			}
+		} else if pm.ErrMessage != "" {
+			barText = "오류: " + pm.ErrMessage
+		}
+	}
+	DrawText(screen, innerX, my+2, innerW, barText, titleStyle)
+	if pm.CurrentLabel != "" {
+		DrawText(screen, innerX, my+3, innerW, "현재: "+pm.CurrentLabel, theme.ModalBg)
+	}
+
+	// Separator line
+	sepLine := strings.Repeat("─", innerW)
+	DrawText(screen, innerX, my+4, innerW, sepLine, theme.Border)
+
+	// Scrollable live log viewport
+	logTop := my + 5
+	logRows := mh - 7
+	if logRows < 1 {
+		logRows = 1
+	}
+	logs := pm.Logs
+	maxStart := len(logs) - logRows
+	if maxStart < 0 {
+		maxStart = 0
+	}
+	start := pm.ScrollOffset
+	if pm.AutoScroll {
+		start = maxStart
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start > maxStart {
+		start = maxStart
+	}
+
+	if len(logs) == 0 {
+		DrawText(screen, innerX, logTop, innerW, "실행 로그를 기다리는 중...", theme.Muted)
+	} else {
+		for row := 0; row < logRows && start+row < len(logs); row++ {
+			ln := logs[start+row]
+			st := classifyLogLineStyle(ln, theme)
+			DrawText(screen, innerX, logTop+row, innerW, ln, st)
+		}
+	}
+
+	// Footer hint
+	footerY := my + mh - 2
+	if pm.Active {
+		DrawText(screen, innerX, footerY, innerW, "[↑↓/PgUp/PgDn] 로그 스크롤   [Esc] 작업 취소", theme.BadgeUpdate)
+	} else {
+		DrawText(screen, innerX, footerY, innerW, "[↑↓/PgUp/PgDn] 로그 스크롤   [Enter / Esc] 닫기 및 상태 새로고침", theme.SectionTitle)
+	}
+}
+
+func classifyLogLineStyle(line string, theme Theme) tcell.Style {
+	switch {
+	case strings.Contains(line, "[❌]") || strings.Contains(line, "[ERROR]") || strings.Contains(line, "오류") || strings.Contains(line, "실패"):
+		return theme.BadgeError
+	case strings.Contains(line, "✅") || strings.Contains(line, "완료") || strings.Contains(line, "통과"):
+		return theme.BadgeOK
+	case strings.Contains(line, "[⚠️]") || strings.Contains(line, "[DRY-RUN]") || strings.Contains(line, "경고"):
+		return theme.BadgeUpdate
+	case strings.Contains(line, "###") || strings.Contains(line, "[⬇️") || strings.Contains(line, "[🔐]") || strings.Contains(line, "[🛠️]"):
+		return theme.SectionTitle
+	default:
+		return theme.ModalBg
+	}
 }

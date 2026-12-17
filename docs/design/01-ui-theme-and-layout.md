@@ -8,29 +8,23 @@
 
 ---
 
-## 2. 반응형 레이아웃 및 CJK 폭 처리 (`layout.go`, `text.go`)
+## 2. 상단 타이틀·하단 상태표시줄 및 반응형 분할 레이아웃
 
-- **Wide 모드 (`width >= 88`)**: 좌측 목록(52%) + 우측 프리뷰 패인(48%) 좌우 분할.
-- **Stacked 모드 (`width < 88`, 예: 80×24 좁은 터미널)**: 상단 목록(55%) + 하단 프리뷰 패인(45%) 상하 분할로 자동 전환.
-- **Unicode 그래핌 폭 계산**: `github.com/rivo/uniseg`를 통해 한글·CJK·이모지 표시 폭을 정확히 계산하고 경계 초과 시 안전 절삭(`…`)하여 터미널 줄 밀림을 원천 방지합니다.
+- **상단 헤더 (`row 0`)**:
+  - 좌측: `🛠️ sciectl <버전>` + `@<hostname>` 배지(Cyan) + `Remote/Local` + `Scope`
+  - 우측: `[Issues]` 클릭 배지(Red, 시간 왼쪽) + 실시간 시계(`YYYY-MM-DD HH:MM`, 제일 오른쪽)
+- **하단 2줄 상태바 (`row h-2`, `row h-1`)**:
+  - `row h-2`: 실시간 작업 진행 스피너/메시지 또는 완료 요약 상태줄
+  - `row h-1`: 좌측 단축키 메뉴 + 우측 끝 `parkjunhong77@gmail.com` 배지(Amber). 터미널 폭이 좁을 경우 **단축키 메뉴 노출을 최우선**으로 하여 이메일 배지를 자동 생략합니다.
+- **반응형 동적 분할 레이아웃 (`layout.go`, `text.go`)**:
+  - **Wide 모드 (`width >= 88`)**: `SplitRatio`(기본 `0.52`, 범위 `[0.25, 0.75]`) 기반 좌/우 분할. `Shift+←`/`Shift+→` 및 가운데 경계선 마우스 드래그(드래그 중 경계선 Amber 하이라이트)로 실시간 폭 조절 후 `settings.json`에 저장합니다.
+  - **Stacked 모드 (`width < 88`, 예: 80×24 좁은 터미널)**: 상단 목록(55%) + 하단 프리뷰 패인(45%) 상하 분할로 자동 전환.
+  - **초기 로딩 진행 패널**: 시작 시 4단계(매니페스트 동기화·카탈로그 로드·컴포넌트 스캔·원격 버전 병렬 확인) 체크리스트, 진행률 바, 경과 시간 및 실시간 작업 로그를 표시합니다.
+  - **Unicode 그래핌 폭 계산**: `github.com/rivo/uniseg`를 통해 한글·CJK·이모지 표시 폭을 정확히 계산하고 경계 초과 시 안전 절삭(`…`)하여 터미널 줄 밀림을 원천 방지합니다.
 
 ---
 
-## 3. 트랜잭션 실행 시 Suspend / Resume 시퀀스 (`src/internal/app/suspend.go`)
+## 3. 도구 내부 실행 대화창 (`ModalProgress`) 및 `sudo` 사전 인증 모델
 
-```mermaid
-sequenceDiagram
-    participant U as 사용자
-    participant TUI as tcell/v2 TUI (app)
-    participant Term as 일반 쉘 터미널
-    participant TX as Transaction Engine (tx)
-
-    U->>TUI: 항목 선택 및 확인 모달 승인 (Enter / y)
-    TUI->>Term: screen.Suspend() (Alt-Screen 해제, Canonical TTY 복구)
-    TUI->>TX: 파이프라인 실행 (sudo / apt / dnf / Bash 훅 / Notice 출력)
-    TX-->>Term: 실행 로그 및 완료 요약 출력
-    Term->>U: "계속하려면 Enter 키를 누르세요..."
-    U->>Term: Enter 입력
-    Term->>TUI: screen.Resume() + EnableMouse() + screen.Sync()
-    TUI->>TUI: 로컬 매니페스트 및 상태 비동기 자동 재조회
-```
+- 모든 로컬 설치·업데이트·제거·`--rebuild`·자가 업데이트 작업은 Alt-Screen을 유지한 채 **도구 내부 실행 대화창(`ModalProgress`)**에서 비동기 스트리밍(`modalLogWriter`)으로 실행됩니다.
+- `sudoers`, OS 패키지(`apt`/`dnf`), `--target global` 등 `sudo` 암호 입력이 실제로 필요하고 `sudo -n true`가 실패하는 경우에만 최소 `sudo -v` 인증 1회를 거친 뒤 즉시 TUI 내부 실행 대화창으로 복귀하여 작업을 완료합니다.
