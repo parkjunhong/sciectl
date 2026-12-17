@@ -6,19 +6,20 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/parkjunhong/sciectl/src/internal/catalog"
 	"github.com/parkjunhong/sciectl/src/internal/config"
 	"github.com/parkjunhong/sciectl/src/internal/input"
-	"github.com/parkjunhong/sciectl/src/internal/rebuild"
 	"github.com/parkjunhong/sciectl/src/internal/selfupdate"
 	"github.com/parkjunhong/sciectl/src/internal/tx"
 	"github.com/parkjunhong/sciectl/src/internal/ui"
 )
+
+const issuesURL = "https://github.com/parkjunhong/sciectl/issues"
 
 // Options configures initial TUI startup behavior.
 type Options struct {
@@ -29,7 +30,7 @@ type Options struct {
 	Stdout       io.Writer
 }
 
-// App manages the tcell/v2 TUI event loop, state, background goroutines, and Suspend/Resume transactions.
+// App manages the tcell/v2 TUI event loop, state, background goroutines, and in-tool progress dialogs.
 type App struct {
 	cfg         *config.RuntimeConfig
 	engine      *tx.Engine
@@ -114,11 +115,13 @@ func (a *App) Run(parentCtx context.Context) error {
 		}
 	}()
 
-	// Trigger initial non-blocking background data loads.
-	a.loadInstalledAsync(ctx, true)
-	a.loadCatalogsAsync(ctx)
-	a.loadComponentsAsync(ctx)
+	// Trigger staged initial non-blocking load with live progress visualization.
+	a.runInitialLoadAsync(ctx)
 
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+
+	lastClockMinute := time.Now().Minute()
 	a.draw()
 
 	for {
@@ -131,6 +134,22 @@ func (a *App) Run(parentCtx context.Context) error {
 			cancel()
 			a.wg.Wait()
 			return nil
+		case now := <-ticker.C:
+			needDraw := false
+			a.state.mu.Lock()
+			a.state.now = now
+			if a.state.loadingCount > 0 || a.state.loadingProgress.Active || a.state.progressModal.Active {
+				a.state.spinnerFrame++
+				needDraw = true
+			}
+			a.state.mu.Unlock()
+			if now.Minute() != lastClockMinute {
+				lastClockMinute = now.Minute()
+				needDraw = true
+			}
+			if needDraw {
+				a.draw()
+			}
 		case <-a.redrawCh:
 			a.draw()
 		case ev := <-evCh:
@@ -152,6 +171,19 @@ func (a *App) draw() {
 
 func (a *App) hitZones() input.HitZones {
 	hz := input.HitZones{
+		IssuesRect: input.Rect{
+			X: a.lastLayout.IssuesBox.X,
+			Y: a.lastLayout.IssuesBox.Y,
+			W: a.lastLayout.IssuesBox.W,
+			H: a.lastLayout.IssuesBox.H,
+		},
+		SplitArea: input.Rect{
+			X: a.lastLayout.SplitArea.X,
+			Y: a.lastLayout.SplitArea.Y,
+			W: a.lastLayout.SplitArea.W,
+			H: a.lastLayout.SplitArea.H,
+		},
+		SplitBorderX: a.lastLayout.SplitBorderX,
 		ListRect: input.Rect{
 			X: a.lastLayout.LeftPane.X,
 			Y: a.lastLayout.LeftPane.Y,
@@ -191,13 +223,49 @@ func (a *App) handleEvent(ctx context.Context, ev tcell.Event) bool {
 func (a *App) handleMouse(ctx context.Context, ev *tcell.EventMouse) bool {
 	a.state.mu.RLock()
 	modal := a.state.activeModal
+	dragging := a.state.draggingSplit
 	a.state.mu.RUnlock()
+
 	if modal != ui.ModalNone {
+		if modal == ui.ModalProgress {
+			btns := ev.Buttons()
+			if btns&tcell.WheelUp != 0 {
+				a.scrollProgressModal(-3)
+			} else if btns&tcell.WheelDown != 0 {
+				a.scrollProgressModal(3)
+			}
+		}
+		return false
+	}
+
+	mx, _ := ev.Position()
+	btns := ev.Buttons()
+
+	// Continue or finalize active split-border drag.
+	if dragging {
+		if btns&tcell.Button1 != 0 && a.lastLayout.SplitArea.W > 0 {
+			ratio := float64(mx-a.lastLayout.SplitArea.X) / float64(a.lastLayout.SplitArea.W)
+			a.setSplitRatio(ratio, false)
+			return false
+		}
+		a.state.mu.Lock()
+		a.state.draggingSplit = false
+		scope := a.state.txModal.TargetScope
+		a.state.mu.Unlock()
+		a.saveSettingsScope(scope)
 		return false
 	}
 
 	hit := input.HitTest(ev, a.hitZones())
 	switch hit.Target {
+	case input.MouseTargetIssues:
+		a.state.mu.Lock()
+		a.state.activeModal = ui.ModalIssues
+		a.state.mu.Unlock()
+	case input.MouseTargetSplitBorder:
+		a.state.mu.Lock()
+		a.state.draggingSplit = true
+		a.state.mu.Unlock()
 	case input.MouseTargetTab:
 		a.switchTab(ctx, ui.TabID(hit.TabIndex))
 	case input.MouseTargetPreview:
@@ -237,12 +305,21 @@ func (a *App) handleKey(ctx context.Context, ev *tcell.EventKey) bool {
 
 	kr := input.MapKey(ev)
 	switch kr.Action {
-	case input.ActionQuit, input.ActionInterrupt:
+	case input.ActionInterrupt:
 		return true
+	case input.ActionQuit:
+		a.state.mu.Lock()
+		a.state.activeModal = ui.ModalQuit
+		a.state.mu.Unlock()
+		return false
 	case input.ActionHelp:
 		a.state.mu.Lock()
 		a.state.activeModal = ui.ModalHelp
 		a.state.mu.Unlock()
+	case input.ActionResizeLeft:
+		a.adjustSplitRatio(-0.03)
+	case input.ActionResizeRight:
+		a.adjustSplitRatio(0.03)
 	case input.ActionTab1:
 		a.switchTab(ctx, ui.TabInstalled)
 	case input.ActionTab2:
@@ -320,11 +397,79 @@ func (a *App) handleSearchKey(ctx context.Context, ev *tcell.EventKey) bool {
 }
 
 func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.EventKey) bool {
+	if modal == ui.ModalQuit {
+		kr := input.MapKey(ev)
+		if kr.Action == input.ActionConfirm {
+			return true
+		}
+		if kr.Action == input.ActionCancel || kr.Action == input.ActionQuit {
+			a.state.mu.Lock()
+			a.state.activeModal = ui.ModalNone
+			a.state.mu.Unlock()
+		}
+		return false
+	}
+
+	if modal == ui.ModalIssues {
+		kr := input.MapKey(ev)
+		switch kr.Action {
+		case input.ActionCopy:
+			a.screen.SetClipboard([]byte(issuesURL))
+			a.setStatus("Issues URL이 클립보드에 복사되었습니다: " + issuesURL)
+		case input.ActionCancel, input.ActionConfirm, input.ActionQuit:
+			a.state.mu.Lock()
+			a.state.activeModal = ui.ModalNone
+			a.state.mu.Unlock()
+		}
+		return false
+	}
+
 	if modal == ui.ModalHelp {
 		kr := input.MapKey(ev)
 		if kr.Action == input.ActionCancel || kr.Action == input.ActionHelp || kr.Action == input.ActionQuit || ev.Key() == tcell.KeyEnter {
 			a.state.mu.Lock()
 			a.state.activeModal = ui.ModalNone
+			a.state.mu.Unlock()
+		}
+		return false
+	}
+
+	if modal == ui.ModalProgress {
+		kr := input.MapKey(ev)
+		switch kr.Action {
+		case input.ActionMoveUp:
+			a.scrollProgressModal(-1)
+		case input.ActionMoveDown:
+			a.scrollProgressModal(1)
+		case input.ActionPageUp:
+			a.scrollProgressModal(-8)
+		case input.ActionPageDown:
+			a.scrollProgressModal(8)
+		case input.ActionHome:
+			a.state.mu.Lock()
+			a.state.progressModal.AutoScroll = false
+			a.state.progressModal.ScrollOffset = 0
+			a.state.mu.Unlock()
+		case input.ActionEnd:
+			a.state.mu.Lock()
+			a.state.progressModal.AutoScroll = true
+			a.state.mu.Unlock()
+		case input.ActionCancel:
+			a.state.mu.Lock()
+			active := a.state.progressModal.Active
+			cancelFn := a.state.activeExecCancel
+			if !active {
+				a.state.activeModal = ui.ModalNone
+			}
+			a.state.mu.Unlock()
+			if active && cancelFn != nil {
+				cancelFn()
+			}
+		case input.ActionConfirm, input.ActionQuit:
+			a.state.mu.Lock()
+			if !a.state.progressModal.Active {
+				a.state.activeModal = ui.ModalNone
+			}
 			a.state.mu.Unlock()
 		}
 		return false
@@ -418,12 +563,55 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 			a.state.pendingKind = pendingNone
 			a.state.mu.Unlock()
 		case input.ActionConfirm:
-			a.executePendingSuspended(ctx)
+			a.executePendingInModal(ctx)
 		}
 		return false
 	}
 
 	return false
+}
+
+func (a *App) scrollProgressModal(delta int) {
+	a.state.mu.Lock()
+	defer a.state.mu.Unlock()
+	total := len(a.state.progressModal.Logs)
+	if a.state.progressModal.AutoScroll {
+		a.state.progressModal.ScrollOffset = total
+		a.state.progressModal.AutoScroll = false
+	}
+	next := a.state.progressModal.ScrollOffset + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= total {
+		a.state.progressModal.ScrollOffset = total
+		a.state.progressModal.AutoScroll = true
+	} else {
+		a.state.progressModal.ScrollOffset = next
+	}
+}
+
+func (a *App) adjustSplitRatio(delta float64) {
+	a.state.mu.RLock()
+	cur := a.state.splitRatio
+	a.state.mu.RUnlock()
+	a.setSplitRatio(cur+delta, true)
+}
+
+func (a *App) setSplitRatio(ratio float64, save bool) {
+	if ratio < config.MinSplitRatio {
+		ratio = config.MinSplitRatio
+	}
+	if ratio > config.MaxSplitRatio {
+		ratio = config.MaxSplitRatio
+	}
+	a.state.mu.Lock()
+	a.state.splitRatio = ratio
+	scope := a.state.txModal.TargetScope
+	a.state.mu.Unlock()
+	if save {
+		a.saveSettingsScope(scope)
+	}
 }
 
 func (a *App) switchTab(ctx context.Context, tab ui.TabID) {
@@ -584,7 +772,7 @@ func (a *App) handleInstalledAction(ctx context.Context, action input.Action) {
 			return
 		}
 		lines := make([]string, 0, len(recs)+2)
-		lines = append(lines, fmt.Sprintf("다음 %d개 설치 항목을 최신 버전으로 업데이트합니다:", len(recs)), "")
+		lines = append(lines, fmt.Sprintf("다음 %d개 설치 항목을 도구 내부 대화창에서 최신 버전으로 업데이트합니다:", len(recs)), "")
 		for _, r := range recs {
 			lines = append(lines, fmt.Sprintf(" - [%s] %s (%s, %s)", r.RecType, r.RecID, r.Scope, r.Version))
 		}
@@ -664,7 +852,7 @@ func (a *App) handleCatalogsAction(ctx context.Context, action input.Action) {
 		plan := catalog.NewTransactionPlan()
 		for _, cid := range selectedIDs {
 			if err := catalog.Resolve(ctx, a.engine.Source(), idx, plan, cid); err != nil {
-				a.setStatus(fmt.Sprintf("카탈로그 해석 실패: %v", err))
+				a.setStatusError(fmt.Sprintf("카탈로그 해석 실패: %v", err))
 				return
 			}
 		}
@@ -765,7 +953,7 @@ func (a *App) handleMaintenanceAction(ctx context.Context, action input.Action) 
 		a.state.pendingKind = pendingRebuildApply
 		a.state.confirmModal = ui.ConfirmModalState{
 			Title: "--rebuild 실행 확인",
-			Lines: []string{"설치된 도구의 completion 위치/버전 및 ~/bin -> ~/.local/bin 보정 체인을 실행합니다."},
+			Lines: []string{"설치된 도구의 completion 위치/버전 및 ~/bin -> ~/.local/bin 보정 체인을 도구 내부 대화창에서 실행합니다."},
 		}
 		a.state.activeModal = ui.ModalConfirm
 		a.state.mu.Unlock()
@@ -793,82 +981,13 @@ func (a *App) handleMaintenanceAction(ctx context.Context, action input.Action) 
 				a.state.pendingKind = pendingSelfUpdate
 				a.state.confirmModal = ui.ConfirmModalState{
 					Title: "sciectl 자가 업데이트 확인",
-					Lines: []string{fmt.Sprintf("sciectl을 %s -> %s 버전으로 업데이트합니다.", a.cfg.Version, latest)},
+					Lines: []string{fmt.Sprintf("sciectl을 %s -> %s 버전으로 도구 내부 대화창에서 업데이트합니다.", a.cfg.Version, latest)},
 				}
 				a.state.activeModal = ui.ModalConfirm
 				a.state.mu.Unlock()
 			} else {
 				a.runMaintenanceSelfCheckAsync(ctx)
 			}
-		}
-	}
-}
-
-func (a *App) executePendingSuspended(ctx context.Context) {
-	a.state.mu.Lock()
-	kind := a.state.pendingKind
-	plan := a.state.pendingPlan
-	recs := a.state.pendingRecs
-	modal := a.state.txModal
-	latest := a.state.maint.LatestVersion
-	a.state.activeModal = ui.ModalNone
-	a.state.pendingKind = pendingNone
-	a.state.mu.Unlock()
-
-	err := RunSuspended(a.screen, a.opts.Stdin, a.opts.Stdout, a.opts.WaitForEnter, func() error {
-		switch kind {
-		case pendingCatalogInstall, pendingComponentInstall:
-			if plan == nil {
-				return nil
-			}
-			only := make([]string, 0, 8)
-			for i, stepName := range tx.AllSteps {
-				if modal.StepEnabled[i] {
-					only = append(only, stepName)
-				}
-			}
-			execErr := a.engine.ExecutePipeline(ctx, plan, tx.PipelineOptions{
-				TargetScope:        modal.TargetScope,
-				TargetUser:         modal.TargetUser,
-				OnlySteps:          only,
-				IncludeDefaultOpts: modal.StepEnabled[3],
-				ForceOverwrite:     modal.ForceOverwrite,
-				AutoYes:            true,
-				DryRun:             modal.DryRun,
-			})
-			a.engine.Notices().Announce(a.opts.Stdout)
-			return execErr
-		case pendingInstalledUpdate:
-			updErr := a.engine.UpdateRecords(ctx, recs, modal.ForceOverwrite, true, modal.DryRun)
-			a.engine.Notices().Announce(a.opts.Stdout)
-			return updErr
-		case pendingInstalledRemove:
-			return a.engine.RemoveRecords(ctx, recs, modal.DryRun)
-		case pendingRebuildApply:
-			runner := rebuild.NewRunner(a.engine, a.opts.Stdout)
-			runner.RunAll(ctx, false)
-			a.engine.Notices().Announce(a.opts.Stdout)
-			return nil
-		case pendingSelfUpdate:
-			if a.selfUpdater == nil || latest == "" {
-				return nil
-			}
-			return a.selfUpdater.ApplyTag(ctx, latest)
-		default:
-			return nil
-		}
-	})
-
-	if err != nil {
-		a.setStatus(fmt.Sprintf("작업 오류: %v", err))
-	} else {
-		a.setStatus("트랜잭션 실행 완료 — 상태를 다시 조회합니다.")
-	}
-	a.loadInstalledAsync(ctx, false)
-	if strings.TrimSpace(a.cfg.SettingsFilePath()) != "" {
-		a.cfg.Settings.DefaultScope = modal.TargetScope
-		if saveErr := config.SaveSettings(a.cfg.SettingsFilePath(), a.cfg.Settings); saveErr != nil {
-			a.setStatus(fmt.Sprintf("설정 저장 경고: %v", saveErr))
 		}
 	}
 }

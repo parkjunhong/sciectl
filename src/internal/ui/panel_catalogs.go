@@ -11,8 +11,9 @@ func renderCatalogsPanel(screen tcell.Screen, layout Layout, vm *ViewModel, them
 	left := layout.LeftPane
 	right := layout.RightPane
 
-	DrawBox(screen, left.X, left.Y, left.W, left.H, fmt.Sprintf("Catalogs (%d)", len(vm.CatalogItems)), theme.BorderActive, theme.SectionTitle)
-	DrawBox(screen, right.X, right.Y, right.W, right.H, "카탈로그 상속 병합 프리뷰", theme.Border, theme.SectionTitle)
+	leftBorder, rightBorder := paneBorders(vm, theme)
+	DrawBox(screen, left.X, left.Y, left.W, left.H, fmt.Sprintf("Catalogs (%d)", len(vm.CatalogItems)), leftBorder, theme.SectionTitle)
+	DrawBox(screen, right.X, right.Y, right.W, right.H, "카탈로그 상속 병합 프리뷰", rightBorder, theme.SectionTitle)
 
 	innerX := left.X + 1
 	innerW := left.W - 2

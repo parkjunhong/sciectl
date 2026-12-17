@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/parkjunhong/sciectl/src/internal/catalog"
@@ -29,7 +30,48 @@ const (
 	ModalTxOptions
 	ModalConfirm
 	ModalHelp
+	ModalQuit
+	ModalIssues
+	ModalProgress
 )
+
+var uiSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+// LoadStageItem represents one checklist step in the initial/background loading view.
+type LoadStageItem struct {
+	Phase  string
+	Label  string
+	Detail string
+	State  int // 0: pending (○), 1: running (⠋), 2: done (✓)
+}
+
+// LoadingProgressState holds real-time progress information shown during initial loading.
+type LoadingProgressState struct {
+	Active       bool
+	Title        string
+	StartedAt    time.Time
+	CurrentLabel string
+	Completed    int
+	Total        int
+	Stages       []LoadStageItem
+	Logs         []string
+}
+
+// ProgressModalState holds live state for the in-tool Install/Update/Remove/Rebuild/SelfUpdate dialog.
+type ProgressModalState struct {
+	Title        string
+	Active       bool
+	Success      bool
+	ErrMessage   string
+	StartedAt    time.Time
+	FinishedAt   time.Time
+	CurrentLabel string
+	Completed    int
+	Total        int
+	Logs         []string
+	ScrollOffset int
+	AutoScroll   bool
+}
 
 // InstalledItem represents a single row in [Tab 1] Installed.
 type InstalledItem struct {
@@ -98,16 +140,25 @@ type ConfirmModalState struct {
 
 // ViewModel is the read-only snapshot rendered by ui.Render without mutating application state.
 type ViewModel struct {
-	Version       string
-	SourceMode    config.SourceMode
-	SourceLabel   string
-	ScopeLabel    string
-	ActiveTab     TabID
-	StatusMessage string
-	Loading       bool
-	SearchActive  bool
-	SearchQuery   string
-	PreviewScroll int
+	Version         string
+	Hostname        string
+	Now             time.Time
+	SpinnerFrame    int
+	SplitRatio      float64
+	DraggingSplit   bool
+	SourceMode      config.SourceMode
+	SourceLabel     string
+	ScopeLabel      string
+	ActiveTab       TabID
+	StatusMessage   string
+	StatusIsError   bool
+	Busy            bool
+	BusyMessage     string
+	Loading         bool
+	LoadingProgress LoadingProgressState
+	SearchActive    bool
+	SearchQuery     string
+	PreviewScroll   int
 
 	// Tab 1: Installed
 	InstalledItems  []InstalledItem
@@ -132,32 +183,38 @@ type ViewModel struct {
 	Maintenance MaintenanceState
 
 	// Modals
-	ActiveModal  ModalKind
-	TxModal      TxModalState
-	ConfirmModal ConfirmModalState
+	ActiveModal   ModalKind
+	TxModal       TxModalState
+	ConfirmModal  ConfirmModalState
+	ProgressModal ProgressModalState
 }
 
 // Render draws the complete TUI frame onto screen and returns the computed Layout.
 func Render(screen tcell.Screen, vm *ViewModel, theme Theme) Layout {
 	w, h := screen.Size()
-	layout := ComputeLayout(w, h)
+	layout := ComputeLayout(w, h, vm.SplitRatio)
 	screen.Clear()
 	FillRect(screen, 0, 0, w, h, theme.Base)
 
-	renderHeader(screen, layout.Header, vm, theme)
+	layout.IssuesBox = renderHeader(screen, layout.Header, vm, theme)
 	renderTabBar(screen, layout, vm, theme)
 
-	switch vm.ActiveTab {
-	case TabInstalled:
-		renderInstalledPanel(screen, layout, vm, theme)
-	case TabCatalogs:
-		renderCatalogsPanel(screen, layout, vm, theme)
-	case TabComponents:
-		renderComponentsPanel(screen, layout, vm, theme)
-	case TabMaintenance:
-		renderMaintenancePanel(screen, layout, vm, theme)
+	if vm.LoadingProgress.Active && shouldShowLoadingView(vm) {
+		renderLoadingPanel(screen, layout, vm, theme)
+	} else {
+		switch vm.ActiveTab {
+		case TabInstalled:
+			renderInstalledPanel(screen, layout, vm, theme)
+		case TabCatalogs:
+			renderCatalogsPanel(screen, layout, vm, theme)
+		case TabComponents:
+			renderComponentsPanel(screen, layout, vm, theme)
+		case TabMaintenance:
+			renderMaintenancePanel(screen, layout, vm, theme)
+		}
 	}
 
+	renderStatusBar(screen, layout.StatusBar, vm, theme)
 	renderFooter(screen, layout.Footer, vm, theme)
 
 	switch vm.ActiveModal {
@@ -167,28 +224,102 @@ func Render(screen tcell.Screen, vm *ViewModel, theme Theme) Layout {
 		renderConfirmModal(screen, w, h, vm, theme)
 	case ModalHelp:
 		renderHelpModal(screen, w, h, theme)
+	case ModalQuit:
+		renderQuitModal(screen, w, h, theme)
+	case ModalIssues:
+		renderIssuesModal(screen, w, h, theme)
+	case ModalProgress:
+		renderProgressModal(screen, w, h, vm, theme)
 	}
 
 	return layout
 }
 
-func renderHeader(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) {
+func shouldShowLoadingView(vm *ViewModel) bool {
+	switch vm.ActiveTab {
+	case TabInstalled:
+		return vm.InstalledTotal == 0
+	case TabCatalogs:
+		return vm.CatalogCount == 0
+	case TabComponents:
+		return len(vm.ComponentItems) == 0
+	default:
+		return false
+	}
+}
+
+func renderHeader(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) Box {
 	FillRect(screen, box.X, box.Y, box.W, box.H, theme.Header)
-	modeTag := fmt.Sprintf("Remote: %s", vm.SourceLabel)
-	if vm.SourceMode == config.SourceLocal {
-		modeTag = fmt.Sprintf("Local: %s", vm.SourceLabel)
+
+	now := vm.Now
+	if now.IsZero() {
+		now = time.Now()
 	}
-	loadingTag := ""
-	if vm.Loading {
-		loadingTag = "  [로딩 중...]"
+	// Far right: clock (YYYY-MM-DD HH:MM)
+	clockTxt := fmt.Sprintf(" %s ", now.Format("2006-01-02 15:04"))
+	clockW := DisplayWidth(clockTxt)
+	clockX := box.W - clockW
+	if clockX < 0 {
+		clockX = 0
 	}
-	title := fmt.Sprintf(" sciectl %s  [%s]  [Scope: %s]%s", vm.Version, modeTag, vm.ScopeLabel, loadingTag)
-	DrawText(screen, box.X, box.Y, box.W, title, theme.Header)
+
+	// Immediately left of clock: [Issues] clickable badge
+	issuesTxt := " [Issues] "
+	issuesW := DisplayWidth(issuesTxt)
+	issuesX := clockX - issuesW - 1
+	issuesBox := Box{}
+	if issuesX >= 12 {
+		DrawText(screen, issuesX, box.Y, issuesW, issuesTxt, theme.HeaderIssues)
+		issuesBox = Box{X: issuesX, Y: box.Y, W: issuesW, H: 1}
+	} else {
+		issuesX = clockX
+	}
+
+	DrawText(screen, clockX, box.Y, clockW, clockTxt, theme.HeaderClock)
+
+	rightLimit := issuesX - 1
+	if rightLimit < 4 {
+		return issuesBox
+	}
+
+	curX := 0
+	appPart := fmt.Sprintf(" 🛠️ sciectl %s ", vm.Version)
+	appW := DisplayWidth(appPart)
+	if curX < rightLimit {
+		drawW := minInt(appW, rightLimit-curX)
+		DrawText(screen, curX, box.Y, drawW, appPart, theme.Header)
+		curX += drawW
+	}
+
+	if host := strings.TrimSpace(vm.Hostname); host != "" && curX < rightLimit {
+		hostBadge := fmt.Sprintf(" @%s ", host)
+		hostW := DisplayWidth(hostBadge)
+		if curX+hostW <= rightLimit {
+			DrawText(screen, curX, box.Y, hostW, hostBadge, theme.HeaderHost)
+			curX += hostW
+		}
+	}
+
+	if curX < rightLimit {
+		modeTag := fmt.Sprintf("Remote: %s", vm.SourceLabel)
+		if vm.SourceMode == config.SourceLocal {
+			modeTag = fmt.Sprintf("Local: %s", vm.SourceLabel)
+		}
+		meta := fmt.Sprintf(" │ %s │ Scope: %s", modeTag, vm.ScopeLabel)
+		DrawText(screen, curX, box.Y, rightLimit-curX, meta, theme.Header)
+	}
+
+	return issuesBox
 }
 
 func renderTabBar(screen tcell.Screen, layout Layout, vm *ViewModel, theme Theme) {
+	frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+	instLabel := fmt.Sprintf(" [1] Installed (%d)", vm.InstalledTotal)
+	if vm.LoadingProgress.Active && vm.InstalledTotal == 0 {
+		instLabel = fmt.Sprintf(" [1] %s Loading...", frame)
+	}
 	labels := [4]string{
-		fmt.Sprintf(" [1] Installed (%d)", vm.InstalledTotal),
+		instLabel,
 		fmt.Sprintf(" [2] Catalogs (%d)", vm.CatalogCount),
 		" [3] Components",
 		" [4] Maintenance",
@@ -204,23 +335,201 @@ func renderTabBar(screen tcell.Screen, layout Layout, vm *ViewModel, theme Theme
 	}
 }
 
+func renderLoadingPanel(screen tcell.Screen, layout Layout, vm *ViewModel, theme Theme) {
+	left := layout.LeftPane
+	right := layout.RightPane
+
+	frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+	lp := vm.LoadingProgress
+	elapsed := 0.0
+	if !lp.StartedAt.IsZero() {
+		now := vm.Now
+		if now.IsZero() {
+			now = time.Now()
+		}
+		elapsed = now.Sub(lp.StartedAt).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+	}
+
+	leftBorder := theme.BadgeUpdate
+	rightBorder := theme.BorderActive
+	if vm.DraggingSplit {
+		leftBorder = theme.BorderDrag
+		rightBorder = theme.BorderDrag
+	}
+
+	DrawBox(screen, left.X, left.Y, left.W, left.H, fmt.Sprintf("%s 초기 데이터 로딩 중... (%.1fs)", frame, elapsed), leftBorder, theme.BadgeUpdate)
+	DrawBox(screen, right.X, right.Y, right.W, right.H, "실시간 로딩 작업 로그", rightBorder, theme.SectionTitle)
+
+	// Left pane: title, progress bar, current task, 4-stage checklist
+	x := left.X + 2
+	innerW := left.W - 4
+	y := left.Y + 2
+	maxY := left.Y + left.H - 1
+	if innerW >= 10 {
+		title := lp.Title
+		if title == "" {
+			title = "sciectl 환경 및 레지스트리 초기화"
+		}
+		if y < maxY {
+			DrawText(screen, x, y, innerW, fmt.Sprintf("%s %s", frame, title), theme.BadgeUpdate)
+			y++
+		}
+		if y < maxY {
+			barW := minInt(28, maxInt(10, innerW-20))
+			bar := BuildProgressBar(barW, lp.Completed, lp.Total, vm.SpinnerFrame)
+			DrawText(screen, x, y, innerW, bar, theme.SectionTitle)
+			y++
+		}
+		if y < maxY && lp.CurrentLabel != "" {
+			DrawText(screen, x, y, innerW, "현재 작업: "+lp.CurrentLabel, theme.RowNormal)
+			y += 2
+		}
+		if y < maxY && len(lp.Stages) > 0 {
+			DrawText(screen, x, y, innerW, "진행 단계:", theme.SectionTitle)
+			y++
+			for _, st := range lp.Stages {
+				if y >= maxY {
+					break
+				}
+				icon := "○"
+				style := theme.Muted
+				switch st.State {
+				case 1:
+					icon = frame
+					style = theme.BadgeUpdate
+				case 2:
+					icon = "✓"
+					style = theme.BadgeOK
+				}
+				line := fmt.Sprintf("  %s %s", icon, st.Label)
+				if st.Detail != "" {
+					line += "  (" + st.Detail + ")"
+				}
+				DrawText(screen, x, y, innerW, line, style)
+				y++
+			}
+		}
+	}
+
+	// Right pane: real-time loading log stream
+	rx := right.X + 2
+	rW := right.W - 4
+	rMaxLines := right.H - 2
+	if rW >= 10 && rMaxLines >= 1 {
+		logs := lp.Logs
+		start := 0
+		if len(logs) > rMaxLines {
+			start = len(logs) - rMaxLines
+		}
+		for row := 0; row < rMaxLines && start+row < len(logs); row++ {
+			ln := logs[start+row]
+			st := theme.Muted
+			if strings.Contains(ln, "✓") || strings.Contains(ln, "완료") {
+				st = theme.BadgeOK
+			} else if strings.Contains(ln, "실패") || strings.Contains(ln, "오류") {
+				st = theme.BadgeError
+			} else if strings.Contains(ln, "중...") {
+				st = theme.RowNormal
+			}
+			DrawText(screen, rx, right.Y+1+row, rW, ln, st)
+		}
+	}
+}
+
+func renderStatusBar(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) {
+	FillRect(screen, box.X, box.Y, box.W, box.H, theme.StatusBar)
+	statusStyle := theme.StatusBar
+	var msg string
+	if vm.Busy || vm.Loading {
+		frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+		busyText := vm.BusyMessage
+		if busyText == "" {
+			busyText = "데이터를 불러오는 중..."
+		}
+		msg = fmt.Sprintf(" %s %s", frame, busyText)
+		statusStyle = tcell.StyleDefault.Foreground(tcell.NewRGBColor(224, 175, 104)).Background(tcell.NewRGBColor(36, 40, 59)).Bold(true)
+	} else if vm.StatusMessage != "" {
+		msg = " " + vm.StatusMessage
+		if vm.StatusIsError {
+			statusStyle = tcell.StyleDefault.Foreground(tcell.NewRGBColor(247, 118, 142)).Background(tcell.NewRGBColor(36, 40, 59)).Bold(true)
+		} else {
+			statusStyle = tcell.StyleDefault.Foreground(tcell.NewRGBColor(158, 206, 106)).Background(tcell.NewRGBColor(36, 40, 59))
+		}
+	} else {
+		msg = fmt.Sprintf(" ✅ 준비 완료 │ 설치 항목 %d개 · 카탈로그 %d개 · [Shift+←→/경계드래그] 패널 폭 조절", vm.InstalledTotal, vm.CatalogCount)
+	}
+	DrawText(screen, box.X, box.Y, box.W, msg, statusStyle)
+}
+
 func renderFooter(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) {
 	FillRect(screen, box.X, box.Y, box.W, box.H, theme.Footer)
-	var hint string
+
+	var menu string
 	switch vm.ActiveTab {
 	case TabInstalled:
-		hint = " Space:선택  a:전체  u:업데이트  d:제거  U:업데이트가능  t:Scope  s:정렬  /:검색  r:새로고침  ?:도움말  q:종료"
+		menu = " [1-4]탭 [Space]선택 [u]업데이트 [d]제거 [r]갱신 [Shift+←→]폭 [?]도움말 [q]종료"
 	case TabCatalogs:
-		hint = " Space:선택  Enter:트랜잭션설정  a:전체  /:검색  [/]:프리뷰스크롤  r:새로고침  ?:도움말  q:종료"
+		menu = " [Space]선택 [Enter]설치옵션 [a]전체 [/]검색 [r]갱신 [Shift+←→]폭 [?]도움말 [q]종료"
 	case TabComponents:
-		hint = " f:유형필터  /:퍼지검색  Space:선택  i:설치  [/]:프리뷰스크롤  r:새로고침  ?:도움말  q:종료"
+		menu = " [f]유형 [/]검색 [Space]선택 [i]설치 [r]갱신 [Shift+←→]폭 [?]도움말 [q]종료"
 	case TabMaintenance:
-		hint = " Enter:작업실행  r:캐시갱신  p:Rebuild미리보기  b:Rebuild실행  m:자가업데이트  [/]:스크롤  ?:도움말  q:종료"
+		menu = " [Enter]실행 [r]캐시 [p]미리보기 [b]보정 [m]업데이트 [Shift+←→]폭 [?]도움말 [q]종료"
 	}
-	if vm.StatusMessage != "" {
-		hint = " " + vm.StatusMessage + "  │ " + strings.TrimSpace(hint)
+
+	authorBadge := " " + config.AuthorEmail + " "
+	menuW := DisplayWidth(menu)
+	authorW := DisplayWidth(authorBadge)
+
+	// Narrow width policy: prioritize menu visibility over author email badge.
+	if box.W >= menuW+authorW+1 {
+		DrawText(screen, box.X, box.Y, box.W-authorW-1, menu, theme.Footer)
+		DrawText(screen, box.X+box.W-authorW, box.Y, authorW, authorBadge, theme.FooterAuthor)
+	} else {
+		DrawText(screen, box.X, box.Y, box.W, menu, theme.Footer)
 	}
-	DrawText(screen, box.X, box.Y, box.W, hint, theme.Footer)
+}
+
+// BuildProgressBar builds a Unicode block progress bar (determinate or indeterminate pulse).
+func BuildProgressBar(width, completed, total, spinnerFrame int) string {
+	if width < 6 {
+		width = 6
+	}
+	if total > 0 {
+		pct := completed * 100 / total
+		if pct > 100 {
+			pct = 100
+		}
+		filled := completed * width / total
+		if filled > width {
+			filled = width
+		}
+		if filled < 0 {
+			filled = 0
+		}
+		return fmt.Sprintf("[%s%s] %3d%% (%d/%d)", strings.Repeat("█", filled), strings.Repeat("░", width-filled), pct, completed, total)
+	}
+	pos := spinnerFrame % width
+	var b strings.Builder
+	b.WriteByte('[')
+	for i := 0; i < width; i++ {
+		if i == pos || i == (pos+1)%width || i == (pos+2)%width {
+			b.WriteRune('▓')
+		} else {
+			b.WriteRune('░')
+		}
+	}
+	b.WriteString("] 진행 중...")
+	return b.String()
+}
+
+func paneBorders(vm *ViewModel, theme Theme) (left, right tcell.Style) {
+	if vm.DraggingSplit {
+		return theme.BorderDrag, theme.BorderDrag
+	}
+	return theme.BorderActive, theme.Border
 }
 
 func computeScrollWindow(cursor, total, visibleRows int) int {
@@ -238,4 +547,18 @@ func computeScrollWindow(cursor, total, visibleRows int) int {
 		start = 0
 	}
 	return start
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

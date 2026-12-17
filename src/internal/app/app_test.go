@@ -18,7 +18,8 @@ import (
 	"github.com/parkjunhong/sciectl/src/internal/ui"
 )
 
-func TestAppEventLoopTabsSearchAndCleanExit(t *testing.T) {
+func setupTestApp(t *testing.T) (*App, tcell.SimulationScreen, func()) {
+	t.Helper()
 	tmp := t.TempDir()
 	repo := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(filepath.Join(repo, "env/catalogs"), 0o755); err != nil {
@@ -27,15 +28,23 @@ func TestAppEventLoopTabsSearchAndCleanExit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "env/catalogs/catalogs.ini"), []byte("[setup-env]\ntitle=Setup\ncatalog_file=setup-env.catalog\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "env/catalogs/setup-env.catalog"), []byte("TOOLS=env/sciectl\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "env/catalogs/setup-env.catalog"), []byte("TOOLS=utils/demo-cli\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "utils/demo-cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "utils/demo-cli/demo-cli"), []byte("#!/usr/bin/env bash\nreadonly SCRIPT_FILE_VERSION=\"2026.12.17.2\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	cfg := &config.RuntimeConfig{
 		Version:       "v1.0.0",
+		Hostname:      "testhost",
 		SourceMode:    config.SourceLocal,
 		RepoDir:       repo,
 		HomeDir:       tmp,
+		BashEnvFile:   filepath.Join(tmp, ".bashrc"),
 		XDGStateHome:  filepath.Join(tmp, "state"),
 		XDGCacheHome:  filepath.Join(tmp, "cache"),
 		XDGDataHome:   filepath.Join(tmp, "data"),
@@ -47,7 +56,6 @@ func TestAppEventLoopTabsSearchAndCleanExit(t *testing.T) {
 	store := manifest.NewStore(cfg)
 	rel := release.NewClient(src)
 	notices := tx.NewNoticeCollector()
-	defer notices.Cleanup()
 
 	var buf bytes.Buffer
 	eng := tx.NewEngine(cfg, src, store, rel, notices)
@@ -58,8 +66,7 @@ func TestAppEventLoopTabsSearchAndCleanExit(t *testing.T) {
 	if err := sim.Init(); err != nil {
 		t.Fatal(err)
 	}
-	defer sim.Fini()
-	sim.SetSize(100, 30)
+	sim.SetSize(120, 32)
 
 	application := New(cfg, eng, nil, Options{
 		InitialTab:   ui.TabInstalled,
@@ -69,6 +76,17 @@ func TestAppEventLoopTabsSearchAndCleanExit(t *testing.T) {
 		Stdout:       &buf,
 	})
 
+	cleanup := func() {
+		sim.Fini()
+		notices.Cleanup()
+	}
+	return application, sim, cleanup
+}
+
+func TestAppQuitConfirmationResizeAndInToolModalProgress(t *testing.T) {
+	application, sim, cleanup := setupTestApp(t)
+	defer cleanup()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -77,13 +95,78 @@ func TestAppEventLoopTabsSearchAndCleanExit(t *testing.T) {
 		doneCh <- application.Run(ctx)
 	}()
 
-	time.Sleep(80 * time.Millisecond)
-	sim.InjectKey(tcell.KeyRune, '2', tcell.ModNone) // Switch to Catalogs
-	sim.InjectKey(tcell.KeyRune, '3', tcell.ModNone) // Switch to Components
-	sim.InjectKey(tcell.KeyRune, '4', tcell.ModNone) // Switch to Maintenance
-	sim.InjectKey(tcell.KeyRune, '?', tcell.ModNone) // Open Help Modal
-	sim.InjectKey(tcell.KeyEscape, 0, tcell.ModNone) // Close Help Modal
-	sim.InjectKey(tcell.KeyRune, 'ㅂ', tcell.ModNone) // Korean 2-bulsik 'q' to quit
+	time.Sleep(150 * time.Millisecond)
+
+	// 1. Shift+Right adjusts split ratio
+	application.state.mu.RLock()
+	origRatio := application.state.splitRatio
+	application.state.mu.RUnlock()
+
+	sim.InjectKey(tcell.KeyRight, 0, tcell.ModShift)
+	time.Sleep(40 * time.Millisecond)
+
+	application.state.mu.RLock()
+	afterKeyRatio := application.state.splitRatio
+	application.state.mu.RUnlock()
+	if afterKeyRatio <= origRatio {
+		t.Fatalf("expected Shift+Right to increase splitRatio: orig=%.2f after=%.2f", origRatio, afterKeyRatio)
+	}
+
+	// 2. Mouse drag on center divider adjusts split ratio
+	borderX := application.lastLayout.SplitBorderX
+	sim.InjectMouse(borderX, 10, tcell.Button1, tcell.ModNone)
+	sim.InjectMouse(borderX-12, 10, tcell.Button1, tcell.ModNone)
+	sim.InjectMouse(borderX-12, 10, tcell.ButtonNone, tcell.ModNone)
+	time.Sleep(40 * time.Millisecond)
+
+	application.state.mu.RLock()
+	afterDragRatio := application.state.splitRatio
+	application.state.mu.RUnlock()
+	if afterDragRatio >= afterKeyRatio {
+		t.Fatalf("expected left drag to decrease splitRatio: before=%.2f after=%.2f", afterKeyRatio, afterDragRatio)
+	}
+
+	// 3. In-tool install dialog (Components tab -> install utils/demo-cli -> confirm -> ModalProgress completes)
+	sim.InjectKey(tcell.KeyRune, '3', tcell.ModNone) // Components tab
+	time.Sleep(40 * time.Millisecond)
+	sim.InjectKey(tcell.KeyRune, 'i', tcell.ModNone) // Open confirm modal
+	time.Sleep(40 * time.Millisecond)
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone) // Execute in-tool ModalProgress
+	time.Sleep(250 * time.Millisecond)
+
+	application.state.mu.RLock()
+	activeModal := application.state.activeModal
+	progLogs := len(application.state.progressModal.Logs)
+	progSuccess := application.state.progressModal.Success
+	application.state.mu.RUnlock()
+	if activeModal != ui.ModalProgress || progLogs == 0 || !progSuccess {
+		t.Fatalf("expected completed ModalProgress with logs, got modal=%v logs=%d success=%v", activeModal, progLogs, progSuccess)
+	}
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone) // Close ModalProgress
+	time.Sleep(40 * time.Millisecond)
+
+	// 4. [q] opens Quit confirmation modal -> [n] cancels -> [q] + [y] exits cleanly
+	sim.InjectKey(tcell.KeyRune, 'ㅂ', tcell.ModNone) // Korean 'q'
+	time.Sleep(40 * time.Millisecond)
+	application.state.mu.RLock()
+	quitModal := application.state.activeModal
+	application.state.mu.RUnlock()
+	if quitModal != ui.ModalQuit {
+		t.Fatalf("expected ModalQuit on [q], got %v", quitModal)
+	}
+
+	sim.InjectKey(tcell.KeyRune, 'n', tcell.ModNone) // Cancel quit
+	time.Sleep(40 * time.Millisecond)
+	application.state.mu.RLock()
+	afterCancel := application.state.activeModal
+	application.state.mu.RUnlock()
+	if afterCancel != ui.ModalNone {
+		t.Fatalf("expected ModalNone after canceling quit, got %v", afterCancel)
+	}
+
+	sim.InjectKey(tcell.KeyRune, 'q', tcell.ModNone) // Open quit modal again
+	time.Sleep(40 * time.Millisecond)
+	sim.InjectKey(tcell.KeyRune, 'y', tcell.ModNone) // Confirm quit
 
 	if err := <-doneCh; err != nil {
 		t.Fatalf("App.Run returned error: %v", err)

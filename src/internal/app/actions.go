@@ -4,18 +4,27 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/gdamore/tcell/v2"
 	"github.com/parkjunhong/sciectl/src/internal/catalog"
 	"github.com/parkjunhong/sciectl/src/internal/config"
 	"github.com/parkjunhong/sciectl/src/internal/manifest"
 	"github.com/parkjunhong/sciectl/src/internal/rebuild"
+	"github.com/parkjunhong/sciectl/src/internal/selfupdate"
 	"github.com/parkjunhong/sciectl/src/internal/tx"
 	"github.com/parkjunhong/sciectl/src/internal/ui"
 )
+
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 
 // RefreshCacheWithDiff updates the completion cache directory and computes line diffs per changed file.
 func RefreshCacheWithDiff(ctx context.Context, cfg *config.RuntimeConfig, eng *tx.Engine) (string, []ui.DiffFileEntry, error) {
@@ -189,7 +198,6 @@ func BuildSimpleUnifiedDiff(relPath string, oldBytes, newBytes []byte) []string 
 		fmt.Sprintf("@@ -1,%d +1,%d @@", len(oldLines), len(newLines)),
 	}
 
-	// Compute LCS-based line diff for clean git-style unified diff output.
 	m, n := len(oldLines), len(newLines)
 	if m*n > 200000 {
 		for _, ln := range oldLines {
@@ -242,9 +250,12 @@ func BuildSimpleUnifiedDiff(relPath string, oldBytes, newBytes []byte) []string 
 	return out
 }
 
-func (a *App) spawnAsync(ctx context.Context, fn func(context.Context)) {
+func (a *App) spawnAsync(ctx context.Context, busyMsg string, fn func(context.Context)) {
 	a.state.mu.Lock()
 	a.state.loadingCount++
+	if busyMsg != "" {
+		a.state.busyMessage = busyMsg
+	}
 	a.state.mu.Unlock()
 	a.notifyRedraw()
 
@@ -256,6 +267,9 @@ func (a *App) spawnAsync(ctx context.Context, fn func(context.Context)) {
 			if a.state.loadingCount > 0 {
 				a.state.loadingCount--
 			}
+			if a.state.loadingCount == 0 && !a.state.loadingProgress.Active && !a.state.progressModal.Active {
+				a.state.busyMessage = ""
+			}
 			a.state.mu.Unlock()
 			a.notifyRedraw()
 		}()
@@ -263,8 +277,163 @@ func (a *App) spawnAsync(ctx context.Context, fn func(context.Context)) {
 	}()
 }
 
+// runInitialLoadAsync performs staged startup loading with live secaudit-style progress display.
+func (a *App) runInitialLoadAsync(ctx context.Context) {
+	now := time.Now()
+	a.state.mu.Lock()
+	a.state.busyMessage = "로컬 매니페스트 및 레지스트리 초기화 중..."
+	a.state.loadingProgress = ui.LoadingProgressState{
+		Active:       true,
+		Title:        "sciectl 환경 및 레지스트리 초기화",
+		StartedAt:    now,
+		CurrentLabel: "로컬 설치 매니페스트 동기화 중...",
+		Stages: []ui.LoadStageItem{
+			{Phase: "manifest", Label: "로컬 매니페스트 및 레거시 설치 도구 동기화", State: 1},
+			{Phase: "catalogs", Label: "카탈로그 인덱스(catalogs.ini) 로드", State: 0},
+			{Phase: "components", Label: "Canonical 컴포넌트(Tools/Installers/Commands/Keys) 스캔", State: 0},
+			{Phase: "versions", Label: "원격 저장소 최신 버전 병렬 확인", State: 0},
+		},
+		Logs: []string{fmt.Sprintf("[%s] 초기화 시작 (%s 모드)", now.Format("15:04:05"), a.cfg.SourceMode)},
+	}
+	a.state.mu.Unlock()
+	a.notifyRedraw()
+
+	a.spawnAsync(ctx, "로컬 매니페스트 및 레지스트리 초기화 중...", func(c context.Context) {
+		defer func() {
+			a.state.mu.Lock()
+			a.state.loadingProgress.Active = false
+			a.state.mu.Unlock()
+			a.notifyRedraw()
+		}()
+
+		// Stage 1: Sync legacy manifests & list installed items
+		a.updateLoadStage("manifest", 1, "", "로컬 매니페스트 및 레거시 도구 동기화 중...")
+		a.engine.SyncLegacyManifests(c)
+		recs := a.engine.Store().ListInstalled("all")
+		a.state.mu.Lock()
+		a.state.allInstalled = recs
+		a.state.checkingVersions = len(recs) > 0
+		a.state.mu.Unlock()
+		a.updateLoadStage("manifest", 2, fmt.Sprintf("%d개", len(recs)), fmt.Sprintf("✓ 로컬 매니페스트 동기화 완료 (%d개 항목)", len(recs)))
+
+		// Run Stage 2 (Catalogs), Stage 3 (Components), and Stage 4 (Remote Versions) concurrently
+		var stageWG sync.WaitGroup
+
+		stageWG.Add(1)
+		go func() {
+			defer stageWG.Done()
+			a.updateLoadStage("catalogs", 1, "", "카탈로그 인덱스(catalogs.ini) 로드 중...")
+			idx, err := catalog.LoadIndex(c, a.engine.Source())
+			if err != nil {
+				a.updateLoadStage("catalogs", 2, "오류", fmt.Sprintf("카탈로그 로드 실패: %v", err))
+				return
+			}
+			a.state.mu.Lock()
+			a.state.catalogIndex = idx
+			a.state.mu.Unlock()
+			a.updateLoadStage("catalogs", 2, fmt.Sprintf("%d개", len(idx.Order)), fmt.Sprintf("✓ 카탈로그 인덱스 로드 완료 (%d개)", len(idx.Order)))
+			if len(idx.Order) > 0 {
+				a.loadCatalogPreviewAsync(c, idx.Order[0])
+			}
+		}()
+
+		stageWG.Add(1)
+		go func() {
+			defer stageWG.Done()
+			a.updateLoadStage("components", 1, "", "Canonical 컴포넌트 스캔 중...")
+			compIdx, err := a.engine.Source().DiscoverComponents(c)
+			if err != nil && compIdx == nil {
+				a.updateLoadStage("components", 2, "오류", fmt.Sprintf("컴포넌트 스캔 실패: %v", err))
+				return
+			}
+			a.state.mu.Lock()
+			a.state.compIndex = compIdx
+			a.state.mu.Unlock()
+			totalComp := len(compIdx.Tools) + len(compIdx.Installers) + len(compIdx.Commands) + len(compIdx.Keys)
+			a.updateLoadStage("components", 2, fmt.Sprintf("%d개", totalComp), fmt.Sprintf("✓ 컴포넌트 스캔 완료 (도구 %d · 인스톨러 %d · 커맨드 %d · 키 %d)", len(compIdx.Tools), len(compIdx.Installers), len(compIdx.Commands), len(compIdx.Keys)))
+		}()
+
+		stageWG.Add(1)
+		go func() {
+			defer stageWG.Done()
+			if len(recs) == 0 {
+				a.updateLoadStage("versions", 2, "0개", "✓ 설치된 항목이 없어 버전 확인을 건너뜁니다.")
+				return
+			}
+			a.updateLoadStage("versions", 1, fmt.Sprintf("0/%d", len(recs)), fmt.Sprintf("원격 최신 버전 병렬 확인 중... (0/%d)", len(recs)))
+			_, statusMap := a.engine.CheckRecordsUpdateStatus(c, recs, func(done, total int) {
+				a.state.mu.Lock()
+				a.state.loadingProgress.Completed = done
+				a.state.loadingProgress.Total = total
+				a.state.loadingProgress.CurrentLabel = fmt.Sprintf("원격 최신 버전 확인 중... (%d/%d)", done, total)
+				a.state.busyMessage = fmt.Sprintf("원격 최신 버전 확인 중... (%d/%d)", done, total)
+				for i := range a.state.loadingProgress.Stages {
+					if a.state.loadingProgress.Stages[i].Phase == "versions" {
+						a.state.loadingProgress.Stages[i].Detail = fmt.Sprintf("%d/%d", done, total)
+					}
+				}
+				a.state.mu.Unlock()
+				a.notifyRedraw()
+			})
+
+			updCount := 0
+			for _, res := range statusMap {
+				if res.Status == "updatable" {
+					updCount++
+				}
+			}
+			a.state.mu.Lock()
+			a.state.updateStatuses = statusMap
+			a.state.checkingVersions = false
+			a.state.mu.Unlock()
+			a.updateLoadStage("versions", 2, fmt.Sprintf("%d개 (업데이트 가능 %d)", len(recs), updCount), fmt.Sprintf("✓ 원격 버전 확인 완료 (총 %d개, 업데이트 가능 %d개)", len(recs), updCount))
+		}()
+
+		stageWG.Wait()
+
+		a.state.mu.Lock()
+		catCnt := 0
+		if a.state.catalogIndex != nil {
+			catCnt = len(a.state.catalogIndex.Order)
+		}
+		updCnt := 0
+		for _, res := range a.state.updateStatuses {
+			if res.Status == "updatable" {
+				updCnt++
+			}
+		}
+		a.state.statusIsError = false
+		a.state.statusMessage = fmt.Sprintf("✅ 초기화 완료: 설치 항목 %d개 (업데이트 가능 %d개) · 카탈로그 %d개", len(a.state.allInstalled), updCnt, catCnt)
+		a.state.mu.Unlock()
+	})
+}
+
+func (a *App) updateLoadStage(phase string, st int, detail, logMsg string) {
+	ts := time.Now().Format("15:04:05")
+	a.state.mu.Lock()
+	for i := range a.state.loadingProgress.Stages {
+		if a.state.loadingProgress.Stages[i].Phase == phase {
+			a.state.loadingProgress.Stages[i].State = st
+			if detail != "" {
+				a.state.loadingProgress.Stages[i].Detail = detail
+			}
+			break
+		}
+	}
+	if logMsg != "" {
+		a.state.loadingProgress.CurrentLabel = logMsg
+		a.state.busyMessage = logMsg
+		a.state.loadingProgress.Logs = append(a.state.loadingProgress.Logs, fmt.Sprintf("[%s] %s", ts, logMsg))
+		if len(a.state.loadingProgress.Logs) > 200 {
+			a.state.loadingProgress.Logs = a.state.loadingProgress.Logs[len(a.state.loadingProgress.Logs)-200:]
+		}
+	}
+	a.state.mu.Unlock()
+	a.notifyRedraw()
+}
+
 func (a *App) loadInstalledAsync(ctx context.Context, checkRemote bool) {
-	a.spawnAsync(ctx, func(c context.Context) {
+	a.spawnAsync(ctx, "설치 항목 및 원격 버전 조회 중...", func(c context.Context) {
 		a.engine.SyncLegacyManifests(c)
 		recs := a.engine.Store().ListInstalled("all")
 		a.state.mu.Lock()
@@ -278,24 +447,38 @@ func (a *App) loadInstalledAsync(ctx context.Context, checkRemote bool) {
 		if !checkRemote || len(recs) == 0 {
 			return
 		}
-		_, statusMap := a.engine.CheckRecordsUpdateStatus(c, recs, nil)
+		_, statusMap := a.engine.CheckRecordsUpdateStatus(c, recs, func(done, total int) {
+			a.state.mu.Lock()
+			a.state.busyMessage = fmt.Sprintf("원격 최신 버전 확인 중... (%d/%d)", done, total)
+			a.state.mu.Unlock()
+			a.notifyRedraw()
+		})
+		updCnt := 0
+		for _, res := range statusMap {
+			if res.Status == "updatable" {
+				updCnt++
+			}
+		}
 		a.state.mu.Lock()
 		a.state.updateStatuses = statusMap
 		a.state.checkingVersions = false
-		a.state.statusMessage = fmt.Sprintf("설치 항목 %d개 원격 버전 확인 완료", len(recs))
+		a.state.statusIsError = false
+		a.state.statusMessage = fmt.Sprintf("✅ 설치 항목 %d개 원격 버전 확인 완료 (업데이트 가능: %d개)", len(recs), updCnt)
 		a.state.mu.Unlock()
 	})
 }
 
 func (a *App) loadCatalogsAsync(ctx context.Context) {
-	a.spawnAsync(ctx, func(c context.Context) {
+	a.spawnAsync(ctx, "카탈로그 인덱스(catalogs.ini) 로드 중...", func(c context.Context) {
 		idx, err := catalog.LoadIndex(c, a.engine.Source())
 		if err != nil {
-			a.setStatus(fmt.Sprintf("카탈로그 로드 실패: %v", err))
+			a.setStatusError(fmt.Sprintf("카탈로그 로드 실패: %v", err))
 			return
 		}
 		a.state.mu.Lock()
 		a.state.catalogIndex = idx
+		a.state.statusIsError = false
+		a.state.statusMessage = fmt.Sprintf("✅ 카탈로그 %d개 로드 완료", len(idx.Order))
 		a.state.mu.Unlock()
 		a.notifyRedraw()
 
@@ -317,7 +500,7 @@ func (a *App) loadCatalogPreviewAsync(ctx context.Context, catID string) {
 		return
 	}
 
-	a.spawnAsync(ctx, func(c context.Context) {
+	a.spawnAsync(ctx, fmt.Sprintf("카탈로그 '%s' 상속 병합 분석 중...", catID), func(c context.Context) {
 		plan := catalog.NewTransactionPlan()
 		if err := catalog.Resolve(c, a.engine.Source(), idx, plan, catID); err != nil {
 			return
@@ -329,10 +512,10 @@ func (a *App) loadCatalogPreviewAsync(ctx context.Context, catID string) {
 }
 
 func (a *App) loadComponentsAsync(ctx context.Context) {
-	a.spawnAsync(ctx, func(c context.Context) {
+	a.spawnAsync(ctx, "Canonical 컴포넌트 스캔 중...", func(c context.Context) {
 		idx, err := a.engine.Source().DiscoverComponents(c)
 		if err != nil && idx == nil {
-			a.setStatus(fmt.Sprintf("컴포넌트 조회 실패: %v", err))
+			a.setStatusError(fmt.Sprintf("컴포넌트 조회 실패: %v", err))
 			return
 		}
 		a.state.mu.Lock()
@@ -351,7 +534,7 @@ func (a *App) loadComponentDetailAsync(ctx context.Context, kind, id string) {
 	}
 	a.state.mu.RUnlock()
 
-	a.spawnAsync(ctx, func(c context.Context) {
+	a.spawnAsync(ctx, fmt.Sprintf("'%s' 상세 정보 조회 중...", id), func(c context.Context) {
 		src := a.engine.Source()
 		det := ui.ComponentItem{Kind: kind, ID: id}
 		if kind == "tool" {
@@ -376,16 +559,18 @@ func (a *App) loadComponentDetailAsync(ctx context.Context, kind, id string) {
 }
 
 func (a *App) runMaintenanceRefreshAsync(ctx context.Context) {
-	a.spawnAsync(ctx, func(c context.Context) {
+	a.spawnAsync(ctx, "자동완성 캐시 최신화 및 Diff 계산 중...", func(c context.Context) {
 		summary, diffs, err := RefreshCacheWithDiff(c, a.cfg, a.engine)
 		a.state.mu.Lock()
 		if err != nil {
 			a.state.maint.RefreshSummary = fmt.Sprintf("캐시 갱신 오류: %v", err)
 			a.state.statusMessage = a.state.maint.RefreshSummary
+			a.state.statusIsError = true
 		} else {
 			a.state.maint.RefreshSummary = summary
 			a.state.maint.DiffEntries = diffs
-			a.state.statusMessage = summary
+			a.state.statusMessage = "✅ " + summary
+			a.state.statusIsError = false
 		}
 		a.state.previewScroll = 0
 		a.state.mu.Unlock()
@@ -393,14 +578,15 @@ func (a *App) runMaintenanceRefreshAsync(ctx context.Context) {
 }
 
 func (a *App) runMaintenanceRebuildDryRunAsync(ctx context.Context) {
-	a.spawnAsync(ctx, func(c context.Context) {
+	a.spawnAsync(ctx, "--rebuild --dry-run 보정 대상 분석 중...", func(c context.Context) {
 		var buf bytes.Buffer
 		runner := rebuild.NewRunner(a.engine, &buf)
 		res := runner.RunAll(c, true)
 		a.state.mu.Lock()
 		a.state.maint.RebuildPreview = res.Logs
 		a.state.previewScroll = 0
-		a.state.statusMessage = fmt.Sprintf("Rebuild Dry-Run 완료 (예정 보정: %d건)", res.TotalChanges())
+		a.state.statusMessage = fmt.Sprintf("✅ Rebuild Dry-Run 완료 (예정 보정: %d건)", res.TotalChanges())
+		a.state.statusIsError = false
 		a.state.mu.Unlock()
 	})
 }
@@ -409,14 +595,16 @@ func (a *App) runMaintenanceSelfCheckAsync(ctx context.Context) {
 	if a.selfUpdater == nil {
 		return
 	}
-	a.spawnAsync(ctx, func(c context.Context) {
+	a.spawnAsync(ctx, "GitHub Releases 최신 sciectl 버전 확인 중...", func(c context.Context) {
 		info, err := a.selfUpdater.CheckLatest(c)
 		a.state.mu.Lock()
 		if err != nil {
 			a.state.maint.SelfCheckStatus = fmt.Sprintf("최신 릴리스 확인 실패: %v", err)
+			a.state.statusIsError = true
 		} else {
 			a.state.maint.LatestVersion = info.LatestTag
 			a.state.maint.SelfUpdatable = info.Updatable
+			a.state.statusIsError = false
 			if info.Updatable {
 				a.state.maint.SelfCheckStatus = fmt.Sprintf("⬆ 새 릴리스 사용 가능: %s -> %s", info.CurrentVersion, info.LatestTag)
 			} else {
@@ -428,10 +616,320 @@ func (a *App) runMaintenanceSelfCheckAsync(ctx context.Context) {
 	})
 }
 
+// modalLogWriter streams stdout/stderr bytes line-by-line into State.progressModal.Logs.
+type modalLogWriter struct {
+	app *App
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *modalLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.buf.Write(p)
+	for {
+		data := w.buf.Bytes()
+		idx := bytes.IndexAny(data, "\n\r")
+		if idx < 0 {
+			break
+		}
+		line := strings.TrimRight(string(data[:idx]), "\r\n")
+		w.buf.Next(idx + 1)
+		w.pushLine(line)
+	}
+	return n, err
+}
+
+func (w *modalLogWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.buf.Len() > 0 {
+		line := strings.TrimRight(w.buf.String(), "\r\n")
+		w.buf.Reset()
+		w.pushLine(line)
+	}
+}
+
+func (w *modalLogWriter) pushLine(raw string) {
+	clean := strings.TrimSpace(ansiEscapeRe.ReplaceAllString(raw, ""))
+	if clean == "" {
+		return
+	}
+	w.app.state.mu.Lock()
+	w.app.state.progressModal.Logs = append(w.app.state.progressModal.Logs, clean)
+	if len(w.app.state.progressModal.Logs) > 1000 {
+		w.app.state.progressModal.Logs = w.app.state.progressModal.Logs[len(w.app.state.progressModal.Logs)-1000:]
+	}
+	w.app.state.progressModal.CurrentLabel = clean
+	w.app.state.busyMessage = clean
+	w.app.state.mu.Unlock()
+	w.app.notifyRedraw()
+}
+
+// executePendingInModal runs install/update/remove/rebuild/self-update inside the TUI ModalProgress dialog.
+func (a *App) executePendingInModal(ctx context.Context) {
+	a.state.mu.Lock()
+	kind := a.state.pendingKind
+	plan := a.state.pendingPlan
+	recs := append([]manifest.InstalledRecord(nil), a.state.pendingRecs...)
+	modal := a.state.txModal
+	latest := a.state.maint.LatestVersion
+	a.state.pendingKind = pendingNone
+	a.state.mu.Unlock()
+
+	// If sudo password is genuinely required (non-dry-run privileged step & sudo -n true fails),
+	// perform minimal sudo -v authentication before returning immediately into the in-tool dialog.
+	if needsInteractiveSudo(kind, plan, recs, modal, a.cfg.TargetOS) {
+		if err := ensureSudoCached(ctx, a.screen, a.opts.Stdin, a.opts.Stdout); err != nil {
+			a.setStatusError(fmt.Sprintf("sudo 인증 실패: %v", err))
+			a.state.mu.Lock()
+			a.state.activeModal = ui.ModalNone
+			a.state.mu.Unlock()
+			return
+		}
+	}
+
+	title, totalItems := describePendingJob(kind, plan, recs, modal.DryRun)
+	execCtx, execCancel := context.WithCancel(ctx)
+	now := time.Now()
+
+	a.state.mu.Lock()
+	a.state.activeExecCancel = execCancel
+	a.state.activeModal = ui.ModalProgress
+	a.state.busyMessage = title + " 진행 중..."
+	a.state.progressModal = ui.ProgressModalState{
+		Title:        title,
+		Active:       true,
+		StartedAt:    now,
+		CurrentLabel: "작업 준비 중...",
+		Completed:    0,
+		Total:        totalItems,
+		Logs:         []string{fmt.Sprintf("[%s] %s 시작", now.Format("15:04:05"), title)},
+		AutoScroll:   true,
+	}
+	a.state.mu.Unlock()
+	a.notifyRedraw()
+
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer execCancel()
+
+		logW := &modalLogWriter{app: a}
+		notices := tx.NewNoticeCollector()
+		defer notices.Cleanup()
+
+		execEng := tx.NewEngine(a.cfg, a.engine.Source(), a.engine.Store(), a.engine.ReleaseClient(), notices)
+		execEng.Stdin = strings.NewReader("")
+		execEng.Stdout = logW
+		execEng.Stderr = logW
+
+		var runErr error
+		switch kind {
+		case pendingCatalogInstall, pendingComponentInstall:
+			if plan != nil {
+				only := make([]string, 0, 8)
+				for i, stepName := range tx.AllSteps {
+					if modal.StepEnabled[i] {
+						only = append(only, stepName)
+					}
+				}
+				runErr = execEng.ExecutePipeline(execCtx, plan, tx.PipelineOptions{
+					TargetScope:        modal.TargetScope,
+					TargetUser:         modal.TargetUser,
+					OnlySteps:          only,
+					IncludeDefaultOpts: modal.StepEnabled[3],
+					ForceOverwrite:     modal.ForceOverwrite,
+					AutoYes:            true,
+					DryRun:             modal.DryRun,
+				})
+			}
+		case pendingInstalledUpdate:
+			for i, rec := range recs {
+				if execCtx.Err() != nil {
+					runErr = execCtx.Err()
+					break
+				}
+				a.setProgressStep(i, len(recs), fmt.Sprintf("[%d/%d] %s 업데이트 중...", i+1, len(recs), rec.RecID))
+				if err := execEng.UpdateRecords(execCtx, []manifest.InstalledRecord{rec}, modal.ForceOverwrite, true, modal.DryRun); err != nil && runErr == nil {
+					runErr = err
+				}
+				a.setProgressStep(i+1, len(recs), fmt.Sprintf("[%d/%d] %s 처리 완료", i+1, len(recs), rec.RecID))
+			}
+		case pendingInstalledRemove:
+			for i, rec := range recs {
+				if execCtx.Err() != nil {
+					runErr = execCtx.Err()
+					break
+				}
+				a.setProgressStep(i, len(recs), fmt.Sprintf("[%d/%d] %s 제거 중...", i+1, len(recs), rec.RecID))
+				if err := execEng.RemoveRecords(execCtx, []manifest.InstalledRecord{rec}, modal.DryRun); err != nil && runErr == nil {
+					runErr = err
+				}
+				a.setProgressStep(i+1, len(recs), fmt.Sprintf("[%d/%d] %s 처리 완료", i+1, len(recs), rec.RecID))
+			}
+		case pendingRebuildApply:
+			runner := rebuild.NewRunner(execEng, logW)
+			res := runner.RunAll(execCtx, false)
+			a.setProgressStep(3, 3, fmt.Sprintf("보정 체인 완료 (총 %d건)", res.TotalChanges()))
+		case pendingSelfUpdate:
+			if latest != "" {
+				updater := selfupdate.NewUpdater(a.cfg, a.engine.ReleaseClient(), a.engine.Store(), execEng, logW)
+				runErr = updater.ApplyTag(execCtx, latest)
+			}
+		}
+
+		notices.Announce(logW)
+		logW.Flush()
+
+		finTS := time.Now()
+		a.state.mu.Lock()
+		a.state.activeExecCancel = nil
+		a.state.progressModal.Active = false
+		a.state.progressModal.FinishedAt = finTS
+		if runErr != nil {
+			a.state.progressModal.Success = false
+			a.state.progressModal.ErrMessage = runErr.Error()
+			a.state.progressModal.CurrentLabel = fmt.Sprintf("실패: %v", runErr)
+			a.state.statusMessage = fmt.Sprintf("❌ %s 오류: %v", title, runErr)
+			a.state.statusIsError = true
+		} else {
+			a.state.progressModal.Success = true
+			a.state.progressModal.CurrentLabel = "모든 작업이 정상 완료되었습니다."
+			a.state.statusMessage = fmt.Sprintf("✅ %s 완료", title)
+			a.state.statusIsError = false
+		}
+		if a.state.loadingCount == 0 {
+			a.state.busyMessage = ""
+		}
+		a.state.mu.Unlock()
+		a.notifyRedraw()
+
+		// Persist scope preference & refresh installed state in background
+		a.saveSettingsScope(modal.TargetScope)
+		a.loadInstalledAsync(ctx, false)
+	}()
+}
+
+func (a *App) setProgressStep(completed, total int, label string) {
+	a.state.mu.Lock()
+	a.state.progressModal.Completed = completed
+	a.state.progressModal.Total = total
+	a.state.progressModal.CurrentLabel = label
+	a.state.busyMessage = label
+	a.state.mu.Unlock()
+	a.notifyRedraw()
+}
+
+func describePendingJob(kind pendingExecKind, plan *catalog.TransactionPlan, recs []manifest.InstalledRecord, dryRun bool) (string, int) {
+	suffix := ""
+	if dryRun {
+		suffix = " (Dry-Run)"
+	}
+	switch kind {
+	case pendingCatalogInstall:
+		n := 0
+		if plan != nil {
+			n = len(plan.Tools) + len(plan.Installers) + len(plan.Commands) + len(plan.SSHKeys)
+		}
+		return "카탈로그 설치" + suffix, n
+	case pendingComponentInstall:
+		n := 0
+		if plan != nil {
+			n = len(plan.Tools) + len(plan.Installers) + len(plan.Commands) + len(plan.SSHKeys)
+		}
+		return "컴포넌트 설치" + suffix, n
+	case pendingInstalledUpdate:
+		return fmt.Sprintf("설치 항목 업데이트 (%d개)%s", len(recs), suffix), len(recs)
+	case pendingInstalledRemove:
+		return fmt.Sprintf("설치 항목 제거 (%d개)%s", len(recs), suffix), len(recs)
+	case pendingRebuildApply:
+		return "환경 보정 체인 (--rebuild)", 3
+	case pendingSelfUpdate:
+		return "sciectl 자가 업데이트", 0
+	default:
+		return "트랜잭션 실행" + suffix, 0
+	}
+}
+
+func needsInteractiveSudo(kind pendingExecKind, plan *catalog.TransactionPlan, recs []manifest.InstalledRecord, modal ui.TxModalState, targetOS string) bool {
+	if modal.DryRun || targetOS == "darwin" {
+		return false
+	}
+	need := false
+	switch kind {
+	case pendingCatalogInstall, pendingComponentInstall:
+		if modal.TargetScope == "global" {
+			need = true
+		} else if plan != nil {
+			if (modal.StepEnabled[0] && len(plan.SudoersCmds) > 0) ||
+				(modal.StepEnabled[1] && len(plan.RemovePkgs) > 0) ||
+				(modal.StepEnabled[2] && len(plan.InstallPkgs) > 0) {
+				need = true
+			}
+		}
+	case pendingInstalledUpdate, pendingInstalledRemove:
+		for _, r := range recs {
+			if r.Scope == "global" {
+				need = true
+				break
+			}
+		}
+	}
+	if !need {
+		return false
+	}
+	if _, err := exec.LookPath("sudo"); err != nil {
+		return false
+	}
+	// If passwordless sudo or cached timestamp is already valid, stay 100% inside TUI!
+	return exec.Command("sudo", "-n", "true").Run() != nil
+}
+
+func ensureSudoCached(ctx context.Context, screen tcell.Screen, stdin io.Reader, stdout io.Writer) error {
+	if err := screen.Suspend(); err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "sudo", "-v")
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stdout
+	authErr := cmd.Run()
+	resumeErr := screen.Resume()
+	screen.EnableMouse()
+	screen.Sync()
+	if authErr != nil {
+		return authErr
+	}
+	return resumeErr
+}
+
 func (a *App) setStatus(msg string) {
 	a.state.mu.Lock()
 	a.state.statusMessage = msg
+	a.state.statusIsError = false
 	a.state.mu.Unlock()
+}
+
+func (a *App) setStatusError(msg string) {
+	a.state.mu.Lock()
+	a.state.statusMessage = msg
+	a.state.statusIsError = true
+	a.state.mu.Unlock()
+}
+
+func (a *App) saveSettingsScope(scope string) {
+	if strings.TrimSpace(a.cfg.SettingsFilePath()) == "" {
+		return
+	}
+	a.state.mu.RLock()
+	ratio := a.state.splitRatio
+	a.state.mu.RUnlock()
+	a.cfg.Settings.DefaultScope = scope
+	a.cfg.Settings.SplitRatio = ratio
+	if saveErr := config.SaveSettings(a.cfg.SettingsFilePath(), a.cfg.Settings); saveErr != nil {
+		a.setStatusError(fmt.Sprintf("설정 저장 경고: %v", saveErr))
+	}
 }
 
 func (a *App) collectSelectedInstalled() []manifest.InstalledRecord {

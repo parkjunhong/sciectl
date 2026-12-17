@@ -26,6 +26,8 @@ const (
 	ActionEnd
 	ActionMoveLeft
 	ActionMoveRight
+	ActionResizeLeft
+	ActionResizeRight
 	ActionToggleSelect
 	ActionSelectAll
 	ActionUpdate
@@ -40,6 +42,7 @@ const (
 	ActionDryRun
 	ActionRebuild
 	ActionSelfUpdate
+	ActionCopy
 	ActionScrollPreviewUp
 	ActionScrollPreviewDown
 )
@@ -124,6 +127,9 @@ func MapKey(ev *tcell.EventKey) KeyResult {
 	if ev == nil {
 		return KeyResult{Action: ActionNone}
 	}
+	hasShift := (ev.Modifiers() & tcell.ModShift) != 0
+	hasCtrl := (ev.Modifiers() & tcell.ModCtrl) != 0
+
 	switch ev.Key() {
 	case tcell.KeyCtrlC:
 		return KeyResult{Action: ActionInterrupt}
@@ -132,6 +138,9 @@ func MapKey(ev *tcell.EventKey) KeyResult {
 	case tcell.KeyEnter:
 		return KeyResult{Action: ActionConfirm}
 	case tcell.KeyTab:
+		if hasShift {
+			return KeyResult{Action: ActionTabPrev}
+		}
 		return KeyResult{Action: ActionTabNext}
 	case tcell.KeyBacktab:
 		return KeyResult{Action: ActionTabPrev}
@@ -148,8 +157,14 @@ func MapKey(ev *tcell.EventKey) KeyResult {
 	case tcell.KeyEnd:
 		return KeyResult{Action: ActionEnd}
 	case tcell.KeyLeft:
+		if hasShift || hasCtrl {
+			return KeyResult{Action: ActionResizeLeft}
+		}
 		return KeyResult{Action: ActionMoveLeft}
 	case tcell.KeyRight:
+		if hasShift || hasCtrl {
+			return KeyResult{Action: ActionResizeRight}
+		}
 		return KeyResult{Action: ActionMoveRight}
 	case tcell.KeyF1:
 		return KeyResult{Action: ActionHelp}
@@ -210,8 +225,8 @@ func mapNormalizedRune(r rune) KeyResult {
 		res.Action = ActionDryRun
 	case 'b', 'B':
 		res.Action = ActionRebuild
-	case 'S' + 1000: // unreachable placeholder
-		res.Action = ActionNone
+	case 'c', 'C':
+		res.Action = ActionCopy
 	case 'g':
 		res.Action = ActionHome
 	case 'G':

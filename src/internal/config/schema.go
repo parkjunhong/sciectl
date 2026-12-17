@@ -17,6 +17,10 @@ const (
 	DefaultSelfRepo        = "parkjunhong/sciectl"
 	DefaultDownloadStreams = 4
 	DefaultParallelMinSize = 1048576
+	AuthorEmail            = "parkjunhong77@gmail.com"
+	DefaultSplitRatio      = 0.52
+	MinSplitRatio          = 0.25
+	MaxSplitRatio          = 0.75
 )
 
 // SourceMode represents where registry resources are loaded from.
@@ -29,12 +33,13 @@ const (
 
 // Settings represents persisted user TUI/CLI preferences stored in settings.json.
 type Settings struct {
-	DefaultScope    string `json:"default_scope"`
-	DefaultTab      string `json:"default_tab"`
-	DefaultOrderBy  string `json:"default_orderby"`
-	AutoUpdate      bool   `json:"auto_update"`
-	DownloadStreams int    `json:"download_streams"`
-	LastRepoDir     string `json:"last_repo_dir,omitempty"`
+	DefaultScope    string  `json:"default_scope"`
+	DefaultTab      string  `json:"default_tab"`
+	DefaultOrderBy  string  `json:"default_orderby"`
+	AutoUpdate      bool    `json:"auto_update"`
+	DownloadStreams int     `json:"download_streams"`
+	SplitRatio      float64 `json:"split_ratio"`
+	LastRepoDir     string  `json:"last_repo_dir,omitempty"`
 }
 
 // RuntimeConfig holds resolved environment variables and execution context.
@@ -43,6 +48,7 @@ type RuntimeConfig struct {
 	Version          string
 	BuildDate        string
 	Commit           string
+	Hostname         string
 	SourceMode       SourceMode
 	RepoDir          string
 	RepoBaseURL      string
@@ -77,6 +83,7 @@ func DefaultSettings() Settings {
 		DefaultOrderBy:  "id",
 		AutoUpdate:      true,
 		DownloadStreams: DefaultDownloadStreams,
+		SplitRatio:      DefaultSplitRatio,
 	}
 }
 
@@ -184,12 +191,17 @@ func ResolveRuntime(binName, version, buildDate, commit string) *RuntimeConfig {
 	if binName == "" {
 		binName = "sciectl"
 	}
+	hostName, hostErr := os.Hostname()
+	if hostErr != nil {
+		hostName = ""
+	}
 
 	cfg := &RuntimeConfig{
 		BinaryName:       binName,
 		Version:          version,
 		BuildDate:        buildDate,
 		Commit:           commit,
+		Hostname:         strings.TrimSpace(hostName),
 		SourceMode:       SourceRemote,
 		RepoDir:          strings.TrimSpace(os.Getenv("SCIECTL_LOCAL_REPO")),
 		RepoBaseURL:      strings.TrimRight(envOrDefault("SCIECTL_REPO_URL", DefaultRepoBaseURL), "/"),

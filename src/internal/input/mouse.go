@@ -20,6 +20,8 @@ type MouseTarget int
 
 const (
 	MouseTargetNone MouseTarget = iota
+	MouseTargetIssues
+	MouseTargetSplitBorder
 	MouseTargetTab
 	MouseTargetListRow
 	MouseTargetPreview
@@ -35,10 +37,13 @@ type MouseHit struct {
 
 // HitZones holds screen coordinates populated during layout for mouse hit-testing.
 type HitZones struct {
-	TabRects    [4]Rect
-	ListRect    Rect
-	ListHeaderH int
-	PreviewRect Rect
+	IssuesRect   Rect
+	SplitArea    Rect
+	SplitBorderX int
+	TabRects     [4]Rect
+	ListRect     Rect
+	ListHeaderH  int
+	PreviewRect  Rect
 }
 
 // HitTest resolves a tcell.EventMouse against the active screen layout HitZones.
@@ -64,6 +69,16 @@ func HitTest(ev *tcell.EventMouse, zones HitZones) MouseHit {
 
 	if btns&tcell.Button1 == 0 {
 		return MouseHit{Target: MouseTargetNone}
+	}
+
+	if zones.IssuesRect.W > 0 && zones.IssuesRect.Contains(x, y) {
+		return MouseHit{Target: MouseTargetIssues}
+	}
+
+	if zones.SplitBorderX > 0 &&
+		zones.SplitArea.Contains(x, y) &&
+		x >= zones.SplitBorderX-1 && x <= zones.SplitBorderX+1 {
+		return MouseHit{Target: MouseTargetSplitBorder}
 	}
 
 	for i := 0; i < 4; i++ {
