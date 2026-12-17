@@ -1,0 +1,13 @@
+# Go build & test artifacts
+/bin/
+/dist/
+coverage.out
+*.test
+*.out
+
+# IDE & OS files
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*~

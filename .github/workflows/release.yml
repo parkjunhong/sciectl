@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Static Bundles and Publish GitHub Release
+    runs-on: ubuntu-latest
+    env:
+      GIT_DEFAULT_HASH: sha256
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run quality gate before release
+        run: |
+          test -z "$(gofmt -l src)"
+          if grep -rnE '^[[:space:]]*_[[:space:]]*=' src; then exit 1; fi
+          bash -n install/sciectl.completion scripts/install-sciectl.sh
+          make check
+
+      - name: Build 4 platform static bundles and verify integrity
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          BUILD_DATE="$(date -u +%Y.%m.%d)"
+          make bundle VERSION="${RELEASE_TAG}" BUILD_DATE="${BUILD_DATE}" COMMIT="${GITHUB_SHA::7}"
+          make verify-bundle VERSION="${RELEASE_TAG}"
+          ls -la dist/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" dist/* \
+              --title "sciectl ${RELEASE_TAG}" \
+              --generate-notes
+          fi
