@@ -1,0 +1,134 @@
+.TH SCIECTL 1 "2026-12-17" "sciectl dev" "User Commands"
+.SH NAME
+sciectl \- Script, Command, Installer & Environment Controller (Go Hybrid CLI + TUI)
+
+.SH SYNOPSIS
+.B sciectl
+[\fB\-\-tui\fR|\fB\-\-no\-tui\fR]
+.br
+.B sciectl
+[\fBinstall\fR] [\fIOPTIONS\fR]
+.br
+.B sciectl update
+[\fIOPTIONS\fR]
+.br
+.B sciectl remove
+[\fIOPTIONS\fR]
+.br
+.B sciectl list
+[\fB\-\-type\fR \fIall\fR|\fIcatalogs\fR|\fItools\fR|\fIinstallers\fR|\fIcommands\fR|\fIkeys\fR] [\fB\-\-installed\fR] [\fB\-\-tool\fR \fINAME\fR[,...]] [\fB\-\-ssh\-key\fR \fINAME\fR[,...]] [\fB\-\-target\fR \fIlocal\fR|\fIglobal\fR] [\fB\-\-orderby\fR \fIORDER\fR] [\fB\-\-local\fR|\fB\-\-remote\fR] [\fB\-\-repo\-dir\fR \fIPATH\fR]
+.br
+.B sciectl info
+[\fB\-\-catalog\fR \fIID\fR[,...]] [\fB\-\-tool\fR \fINAME\fR[,...]] [\fB\-\-installer\fR \fINAME\fR[,...]] [\fB\-\-command\fR \fINAME\fR[,...]] [\fB\-\-ssh\-key\fR \fINAME\fR[,...]] [\fB\-\-local\fR|\fB\-\-remote\fR] [\fB\-\-repo\-dir\fR \fIPATH\fR]
+.br
+.B sciectl refresh
+[\fB\-\-local\fR|\fB\-\-remote\fR] [\fB\-\-repo\-dir\fR \fIPATH\fR]
+.br
+.B sciectl \-\-rebuild
+[\fB\-\-dry\-run\fR] [\fB\-\-local\fR|\fB\-\-remote\fR] [\fB\-\-repo\-dir\fR \fIPATH\fR]
+
+.SH DESCRIPTION
+.B sciectl
+(Script, Command, Installer & Environment Controller)은 Go 기반의 무의존 순수 정적 바이너리(\fBCGO_ENABLED=0\fR)로,
+리눅스 패키지 매니저(\fBdnf\fR, \fBapt\fR, \fBpacman\fR) 및 macOS 패키지 매니저(\fBbrew\fR)와 동일한 방식으로 목적별 환경 카탈로그(\fB@catalog\fR) 및 개별 컴포넌트(커스텀 CLI 도구, 인스톨러, 사후 명령어, Sudoers 권한, SSH 공개키)를 단일 트랜잭션 파이프라인으로 일괄 설치·관리하는 Hybrid CLI + \fBtcell/v2\fR 4탭 TUI 프로비저닝 도구이다.
+
+단축 옵션(Short Option)은 지원하지 않으며 정규 Long Option(\fB\-\-*\fR)만 사용한다.
+TTY 환경에서 인자 없이 \fBsciectl\fR 또는 \fBsciectl \-\-tui\fR를 실행하면 4탭 통합 TUI 대시보드로 진입하며,
+\fB\-\-no\-tui\fR 옵션을 사용하면 기존 텍스트 번호 입력 메뉴로 폴백한다.
+
+.SH HYBRID CLI + TUI MODES
+.TP
+.B sciectl \fR또는\fB sciectl \-\-tui \fR(TTY)
+4탭 통합 TUI 대시보드(\fBInstalled\fR / \fBCatalogs\fR / \fBComponents\fR / \fBMaintenance\fR)를 실행한다.
+.TP
+.B sciectl update \fR/\fB sciectl remove \fR(대상 미지정, TTY)
+\fB[1] Installed\fR 탭으로 즉시 진입하여 비동기 원격 버전 확인 및 다중 선택 업데이트/제거를 수행한다.
+.TP
+.B sciectl install \fR(대상 미지정, TTY)
+\fB[2] Catalogs\fR 탭으로 즉시 진입하여 카탈로그 상속 병합 프리뷰와 트랜잭션 설정 모달을 통해 설치한다.
+.TP
+.B Suspend / Resume 트랜잭션 실행
+TUI에서 실제 트랜잭션 실행 시 \fBscreen.Suspend()\fR로 Alt-Screen을 해제하고 일반 터미널에서 \fBsudo\fR 프롬프트·패키지 매니저·외부 Bash 훅을 실행한 뒤, 사용자 Enter 확인 후 TUI로 복귀하여 상태를 자동 재조회한다.
+
+.SH PIPELINE ARCHITECTURE (8 STEPS)
+.B sciectl install
+명령은 엄격한 의존성 순서에 따라 다음 8단계 파이프라인으로 실행된다:
+.IP "1. \fBsudoers\fR" 4
+\fI/etc/sudoers.d/user\-<계정>\fR 파일에 NOPASSWD 명령어를 병합·정렬하고 \fBvisudo \-c\fR로 문법을 사전 검증한다 (macOS는 자동 생략).
+.IP "2. \fBremove\-packages\fR" 4
+충돌하거나 불필요한 OS 패키지의 실제 설치 여부를 확인한 후 제거한다.
+.IP "3. \fBinstall\-packages\fR" 4
+미설치된 OS 필수 패키지를 일괄 설치한다 (필요 시에만 패키지 인덱스 업데이트 1회 수행).
+.IP "4. \fBdefault\-opts\fR" 4
+\fI~/.local/bin\fR PATH 등록, Git 브랜치 프롬프트, \fIvimrc\fR 옵션을 구성한다 (Linux: \fI~/.bashrc\fR, macOS: \fI~/.bash_profile\fR).
+.IP "5. \fBinstallers\fR" 4
+\fIenv/installers/\fR 하위의 서드파티 소프트웨어 설치 스크립트를 보안 검증 후 실행한다.
+.IP "6. \fBtools\fR" 4
+커스텀 CLI 도구(스크립트 및 외부 \fI.release\fR 바이너리), 연관 \fI.completion\fR 자동완성 스크립트, \fIman\fR 매뉴얼 페이지 및 \fI.post\-install\fR 훅을 원자적으로 설치한다.
+.IP "7. \fBcommands\fR" 4
+\fIenv/commands/\fR 하위의 시스템 사후 구성 명령어를 실행한다.
+.IP "8. \fBssh\-key\fR" 4
+\fI~/.ssh/authorized_keys\fR에 Base64 본문 중복 검사 후 SSH RSA 공개키를 등록한다.
+
+.SH COMMON OPTIONS
+.TP
+.B \-\-tui / \-\-no\-tui
+4탭 통합 TUI 대시보드를 강제 실행하거나, 기존 텍스트 번호 입력 메뉴로 폴백한다.
+.TP
+.BR \-\-local " | " \-\-remote
+로컬 \fBshellscripts\fR 저장소 또는 원격 GitHub 저장소를 소스로 사용한다.
+.TP
+.BR \-\-repo\-dir " " \fIPATH\fR
+\fB\-\-local\fR 사용 시 로컬 \fBshellscripts\fR 레지스트리 루트 디렉토리를 명시한다 (우선순위: \fB\-\-repo\-dir\fR \-> \fBSCIECTL_LOCAL_REPO\fR \-> \fBcwd\fR 상위 디렉토리 탐색).
+.TP
+.B \-\-rebuild
+설치된 도구의 구성 및 경로 보정 체인(1. \fBlocal\fR 전역 completion 이관, 2. completion 버전 동기화, 3. \fI~/bin\fR \-> \fI~/.local/bin\fR 이관)을 실행한다.
+.TP
+.B \-\-no\-update / \-\-force\-update
+GitHub Releases(\fBparkjunhong/sciectl\fR) 기반 자가 업데이트를 건너뛰거나 강제 수행한다. 환경변수 \fB_SCIECTL_SELF_UPDATED=1\fR 설정 시 자가 업데이트 루프 방지를 위해 1회 자동 생략한다.
+.TP
+.B \-\-version / \-\-help
+버전 정보 또는 상세 도움말을 출력한다.
+
+.SH ENVIRONMENT
+.TP
+.B SCIECTL_LOCAL_REPO
+\fB\-\-local\fR 실행 시 탐색할 로컬 \fBshellscripts\fR 저장소 루트 경로.
+.TP
+.B SCIECTL_REPO_URL, SCIECTL_REPO_WEB_URL, SCIECTL_REPO_TREE_API_URL
+기본 레지스트리(\fBparkjunhong/shellscripts\fR) Raw/Web/Tree API URL 재정의.
+.TP
+.B SCIECTL_GITHUB_WEB_URL, SCIECTL_GITHUB_API_URL, GITHUB_TOKEN, GH_TOKEN
+외부 GitHub Releases 조회·다운로드 URL 및 인증 토큰 설정.
+.TP
+.B SCIECTL_FORCE_OS, SCIECTL_FORCE_ARCH
+대상 OS(\fBlinux\fR/\fBdarwin\fR) 및 아키텍처(\fBamd64\fR/\fBarm64\fR) 강제 지정.
+.TP
+.B SCIECTL_DOWNLOAD_STREAMS, SCIECTL_PARALLEL_MIN_BYTES
+HTTP Range(206) 멀티 스트림 병렬 다운로드 스트림 수(기본 4) 및 최소 임계 용량(기본 1 MiB).
+.TP
+.B SCIECTL_AUTO_UPDATE, SCIECTL_NO_UPDATE, _SCIECTL_SELF_UPDATED
+자가 업데이트 활성화/비활성화 및 재실행 루프 방지 제어.
+
+.SH FILES
+.TP
+.I ~/.local/state/sciectl/installed/tools/<cmd>.meta
+로컬(\fB\-\-target local\fR) 설치 도구 매니페스트.
+.TP
+.I /var/lib/sciectl/installed/tools/<cmd>.meta
+전역(\fB\-\-target global\fR) 설치 도구 매니페스트.
+.TP
+.I ~/.local/state/sciectl/installed/keys/<key>.meta
+등록된 SSH 공개키 매니페스트.
+.TP
+.I ~/.cache/sciectl/
+Bash 자동완성용 카탈로그 및 Canonical 컴포넌트 캐시 디렉토리.
+.TP
+.I ~/.config/sciectl/settings.json
+사용자 TUI/CLI 기본 설정 파일.
+
+.SH SEE ALSO
+.BR sciectl-catalog (5)
+
+.SH AUTHOR
+Written by parkjunhong77 <parkjunhong77@gmail.com>.

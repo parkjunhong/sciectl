@@ -1,0 +1,1108 @@
+# =======================================
+# @author   : parkjunhong77@gmail.com
+# @title    : sciectl bash completion.
+# @license  : Apache License 2.0
+# @since    : 2026-05-12
+# @desc     : support Ubuntu 24+, Rocky Linux 9+, RHEL 9+, CentOS Stream 9+, Arch Linux (pacman), macOS (Homebrew Bash)
+# @installation :
+#   1. insert 'source <path>/sciectl.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
+#   2. copy the completion file to /usr/share/bash-completion/completions/sciectl (1st) or /etc/bash_completion.d/sciectl.completion (2nd) for all users.
+# =======================================
+# @version : dev
+
+# =======================================
+# [Bash Completion Parameter Description]
+# 1. COMP_WORDS: an array containing all individual words in the current command line
+#    (현재 커맨드 라인에 입력된 단어들의 배열)
+# 2. COMP_CWORD: an index of the word containing the current cursor position
+#    (현재 커서가 위치한 단어의 인덱스)
+# 3. COMP_LINE: the current command line string
+#    (현재까지 커맨드 라인에 입력된 전체 문자열)
+# 4. COMPREPLY: an array variable from which Bash reads the possible completions
+#    (bash completion이 제안할 단어들의 배열)
+#
+# Arguments of completion function:
+# - $1: name of the command whose arguments are being completed (명령의 이름)
+# - $2: word being completed (현재 커서에서 완성하려고 하는 단어)
+# - $3: word preceding the word being completed (현재 완성하려는 단어의 바로 이전 단어)
+# =======================================
+
+# 원격 GitHub 저장소 Raw 기본 URL
+if [[ -z "${SCIECTL_REPO_RAW_URL_DEFAULT:-}" ]]; then
+  readonly SCIECTL_REPO_RAW_URL_DEFAULT="https://raw.githubusercontent.com/parkjunhong/shellscripts/main"
+fi
+
+##
+# 캐시 디렉토리 경로를 반환합니다.
+# 1순위: ${XDG_CACHE_HOME:-$HOME/.cache}/sciectl
+# 2순위: /tmp/.sciectl_cache_${EUID:-0}
+#
+# @return 캐시 디렉토리 경로
+##
+_sciectl_get_cache_dir() {
+  local dir="${XDG_CACHE_HOME:-$HOME/.cache}/sciectl"
+  if mkdir -p "$dir" 2>/dev/null; then
+    printf '%s\n' "$dir"
+    return 0
+  fi
+  dir="/tmp/.sciectl_cache_${EUID:-$(id -u 2>/dev/null || echo 0)}"
+  mkdir -p "$dir" 2>/dev/null || true
+  printf '%s\n' "$dir"
+}
+
+##
+# 파일의 경과 시간(초 단위)을 계산합니다.
+# Linux(stat -c %Y) 및 macOS(stat -f %m)를 모두 지원합니다.
+#
+# @param $1 {string} 파일 경로
+#
+# @return 경과 시간(초)
+##
+_sciectl_get_file_age() {
+  local file="$1"
+  local now file_mtime
+  now="$(date +%s)"
+  file_mtime="$(stat -c %Y "$file" 2>/dev/null || stat -f %m "$file" 2>/dev/null || echo 0)"
+  echo $(( now - file_mtime ))
+}
+
+##
+# 원격 GitHub에서 catalogs.ini 및 모든 *.catalog 캐시를 백그라운드에서 비동기로 갱신합니다.
+# (중복 실행 방지를 위해 .refresh.lock 타임스탬프 기반 30초 쿨다운 적용)
+#
+# @return 0
+##
+_sciectl_refresh_cache_async() {
+  local cache_dir
+  cache_dir="$(_sciectl_get_cache_dir)"
+  local lock_file="${cache_dir}/.refresh.lock"
+  local raw_base="${SCIECTL_REPO_RAW_URL:-$SCIECTL_REPO_RAW_URL_DEFAULT}"
+
+  if [[ -f "$lock_file" ]]; then
+    local lock_age
+    lock_age="$(_sciectl_get_file_age "$lock_file")"
+    (( lock_age < 30 )) && return 0
+  fi
+  touch "$lock_file" 2>/dev/null || return 0
+
+  (
+    local ini_tmp="${cache_dir}/catalogs.ini.tmp.$$"
+    local ini_file="${cache_dir}/catalogs.ini"
+    if curl -sf --connect-timeout 2 --max-time 4 "${raw_base}/env/catalogs/catalogs.ini" -o "$ini_tmp" 2>/dev/null && [[ -s "$ini_tmp" ]]; then
+      mv -f "$ini_tmp" "$ini_file" 2>/dev/null || true
+    else
+      rm -f "$ini_tmp" 2>/dev/null || true
+      exit 0
+    fi
+
+    local -a cat_files=()
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" =~ ^catalog_file[[:space:]]*=[[:space:]]*(.*) ]]; then
+        local cf="${BASH_REMATCH[1]}"
+        cf="$(echo "$cf" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        [[ -n "$cf" ]] && cat_files+=("$cf")
+      fi
+    done < "$ini_file"
+
+    local cf tmp_cf
+    for cf in "${cat_files[@]}"; do
+      (
+        tmp_cf="${cache_dir}/${cf}.tmp.$$"
+        if curl -sf --connect-timeout 2 --max-time 4 "${raw_base}/env/catalogs/${cf}" -o "$tmp_cf" 2>/dev/null && [[ -s "$tmp_cf" ]]; then
+          mv -f "$tmp_cf" "${cache_dir}/${cf}" 2>/dev/null || true
+        else
+          rm -f "$tmp_cf" 2>/dev/null || true
+        fi
+      ) &
+    done
+
+    # catalogs.ini에서 제거된 구 *.catalog 캐시 정리
+    local existing_cf base_cf keep_cf found_cf
+    for existing_cf in "${cache_dir}"/*.catalog; do
+      [[ -e "$existing_cf" ]] || continue
+      base_cf="$(basename "$existing_cf")"
+      found_cf=0
+      for keep_cf in "${cat_files[@]}"; do
+        if [[ "$base_cf" == "$keep_cf" ]]; then
+          found_cf=1
+          break
+        fi
+      done
+      (( found_cf == 0 )) && rm -f "$existing_cf" 2>/dev/null || true
+    done
+
+    # Canonical 전체 도구/인스톨러/키/명령어 목록(GitHub Git Trees API) 동시 갱신
+    if command -v python3 >/dev/null 2>&1; then
+      (
+        _sciectl_sync_canonical_caches "$cache_dir"
+      ) &
+    fi
+
+    wait
+  ) >/dev/null 2>&1 &
+}
+
+##
+# GitHub Git Trees API로부터 Canonical 4종 캐시를 동기 생성/갱신합니다.
+#
+# @param $1 {string} 캐시 디렉토리 경로
+##
+_sciectl_sync_canonical_caches() {
+  local cache_dir="$1"
+  command -v python3 >/dev/null 2>&1 || return 1
+  local tree_url="${SCIECTL_REPO_TREE_API_URL:-https://api.github.com/repos/parkjunhong/shellscripts/git/trees/main?recursive=1}"
+  curl -sfL --connect-timeout 2 --max-time 4 -H "Accept: application/vnd.github+json" "$tree_url" 2>/dev/null | \
+    python3 -c '
+import json, os, sys
+
+cache_dir = sys.argv[1]
+pid = sys.argv[2]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+
+tools, installers, keys, commands = set(), set(), set(), set()
+for item in data.get("tree", []):
+    if item.get("type") != "blob":
+        continue
+    parts = item.get("path", "").split("/")
+    if len(parts) == 3:
+        cat, tool, fname = parts
+        if cat.startswith("."):
+            continue
+        if cat == "env" and tool in ("installers", "commands", "keys", "catalogs"):
+            continue
+        if fname == tool or fname == f"{tool}.sh" or fname == f"{tool}.release":
+            tools.add(f"{cat}/{tool}")
+    elif len(parts) == 4 and parts[0] == "env":
+        sub, name, fname = parts[1], parts[2], parts[3]
+        if sub == "installers" and (fname == name or fname == f"{name}.sh"):
+            installers.add(name)
+        elif sub == "commands" and (fname == name or fname == f"{name}.sh"):
+            commands.add(name)
+        elif sub == "keys" and fname.endswith(".pub"):
+            keys.add(name)
+
+for fname, items in (
+    ("canonical_tools.txt", tools),
+    ("canonical_installers.txt", installers),
+    ("canonical_keys.txt", keys),
+    ("canonical_commands.txt", commands),
+):
+    if not items:
+        continue
+    tmp_path = os.path.join(cache_dir, f"{fname}.tmp.{pid}")
+    dst_path = os.path.join(cache_dir, fname)
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(" ".join(sorted(items)) + "\n")
+    os.replace(tmp_path, dst_path)
+' "$cache_dir" "$$" 2>/dev/null || true
+}
+
+##
+# 원격 GitHub에서 Canonical 컴포넌트 캐시 파일을 TTL(기본 3600초) 캐시로 조회합니다.
+# <TAB> 입력 시 화면 멈춤을 방지하기 위해 항상 논블로킹으로 동작하며,
+# 캐시가 없거나 만료된 경우 백그라운드 비동기 갱신만 트리거하고 즉시 반환합니다.
+# (캐시 미존재 시 호출측은 내장 Fallback 목록을 즉시 사용)
+#
+# @param $1 {string} 캐시 파일명 (예: canonical_tools.txt)
+# @return 캐시 파일 경로
+##
+_sciectl_fetch_remote_canonical_cache() {
+  local cache_name="$1"
+  local cache_dir
+  cache_dir="$(_sciectl_get_cache_dir)"
+  local cache_file="${cache_dir}/${cache_name}"
+  local ttl="${SCIECTL_CACHE_TTL:-3600}"
+
+  local need_refresh=1
+  if [[ -f "$cache_file" && -s "$cache_file" ]]; then
+    local age
+    age="$(_sciectl_get_file_age "$cache_file")"
+    (( age < ttl )) && need_refresh=0
+  fi
+
+  if (( need_refresh == 1 )); then
+    _sciectl_refresh_cache_async
+  fi
+
+  if [[ -f "$cache_file" && -s "$cache_file" ]]; then
+    printf '%s\n' "$cache_file"
+    return 0
+  fi
+  return 1
+}
+
+##
+# 원격 GitHub에서 catalogs.ini 파일을 TTL(기본 3600초) 캐시로 조회합니다.
+# Stale-While-Revalidate 방식으로 기존 캐시가 있으면 즉시 반환하고 만료 시 백그라운드 갱신합니다.
+#
+# @return catalogs.ini 캐시 파일 경로
+##
+_sciectl_fetch_remote_catalogs_cached() {
+  local cache_dir
+  cache_dir="$(_sciectl_get_cache_dir)"
+  local cache_file="${cache_dir}/catalogs.ini"
+  local ttl="${SCIECTL_CACHE_TTL:-3600}"
+
+  local need_refresh=1
+  if [[ -f "$cache_file" && -s "$cache_file" ]]; then
+    local age
+    age="$(_sciectl_get_file_age "$cache_file")"
+    (( age < ttl )) && need_refresh=0
+  fi
+
+  if (( need_refresh == 1 )); then
+    _sciectl_refresh_cache_async
+  fi
+
+  if [[ -f "$cache_file" && -s "$cache_file" ]]; then
+    printf '%s\n' "$cache_file"
+    return 0
+  fi
+  return 1
+}
+
+##
+# 원격 GitHub에서 개별 *.catalog 파일을 TTL(기본 3600초) 캐시로 조회합니다.
+# Stale-While-Revalidate 방식으로 기존 캐시가 있으면 즉시 반환합니다.
+#
+# @param $1 {string} 카탈로그 파일명 (예: setup-env.catalog) 또는 카탈로그 ID
+#
+# @return 캐시 파일 경로
+##
+_sciectl_fetch_remote_catalog_file_cached() {
+  local target="$1"
+  local cat_file="${target%.catalog}.catalog"
+  local cache_dir
+  cache_dir="$(_sciectl_get_cache_dir)"
+  local local_path="${cache_dir}/${cat_file}"
+  local ttl="${SCIECTL_CACHE_TTL:-3600}"
+
+  local need_refresh=1
+  if [[ -f "$local_path" && -s "$local_path" ]]; then
+    local age
+    age="$(_sciectl_get_file_age "$local_path")"
+    (( age < ttl )) && need_refresh=0
+  fi
+
+  if (( need_refresh == 1 )); then
+    _sciectl_refresh_cache_async
+  fi
+
+  if [[ -f "$local_path" && -s "$local_path" ]]; then
+    printf '%s\n' "$local_path"
+    return 0
+  fi
+  return 1
+}
+
+##
+# 카탈로그 파일(*.catalog)들로부터 특정 필드 키(TOOLS, INSTALLERS, COMMANDS, SSH_KEYS)의
+# 값들을 파싱하여 중복 없이 정렬된 목록으로 추출합니다 (멀티라인 \ 지원).
+#
+# @param $1 {string} 필드 키 이름 (예: TOOLS)
+# @param $@ {array} 카탈로그 파일 경로 목록
+#
+# @return 추출된 고유 항목 목록 (공백 구분)
+##
+_sciectl_parse_catalog_field() {
+  local field_key="$1"
+  shift
+  local -a files=("$@")
+  (( ${#files[@]} > 0 )) || return 0
+
+  awk -v fkey="$field_key" '
+    $0 ~ ("^" fkey "=") {
+      val = substr($0, length(fkey) + 2)
+      while (val ~ /\\$/) {
+        sub(/\\$/, "", val)
+        if ((getline next_line) > 0) {
+          val = val " " next_line
+        }
+      }
+      split(val, arr, ",")
+      for (i in arr) {
+        gsub(/^[ \t]+|[ \t]+$/, "", arr[i])
+        if (arr[i] != "") print arr[i]
+      }
+    }
+  ' "${files[@]}" 2>/dev/null | sort -u | tr '\n' ' '
+}
+
+##
+# 카탈로그, 도구, 인스톨러, 명령어, 키 등의 자동완성 후보군을 원격 카탈로그 정의 기준으로 로드합니다.
+# 작업 디렉토리 조회는 전면 금지되며, 오직 원격 GitHub의 catalogs.ini 및 *.catalog 파일의
+# 정의 내용만 TTL(60초) 캐시를 통해 수집합니다.
+##
+_sciectl_load_candidates() {
+  # 1. Fallback 기본값 (네트워크 단절 및 최초 실행 비상용)
+  catalog_candidates="setup-env default-server default-devops network docker install-lets-encrypt-certificate git gitlab ai-agent installer security powerdns nginx"
+  tool_candidates="ai-agent/asr-cli auth/cert-to-p12 auth/request-letsenc-single-cert auth/request-letsenc-wildcard-cert auth/send-certificate build/clean-project build/deploy-profile build/remove-deploy collection/csv-to-map compress/tar-dirs db/h2-db-migrate db/mariadb-backup db/mariadb-restore defguard/defguard-versions docker/dkcontls docker/dknetcli docker/install-docker docker/install-docker-dev-config docker/pull-gitlab-images docker/setup-compose-service docker/setup-docker-compose env/sciectl es/es-index-usage es/es-search-index fail2ban/fail2ban-unbanip git/git-branch git/git-commit git/git-config git/git-ff-sync git/git-getpr git/git-init git/git-log-abbr git/git-log-all git/git-merge git/git-modify git/git-mrq git/git-pull git/git-pull-all git/git-push-after-sync git/git-push-all git/git-status-all git/git-tags gitlab/clone-gitlab-projects gitlab/gitlab-clone installer/install-albert-with-socket installer/install-antigravity-ide installer/install-antigravity-x64 installer/install-maven io/concat-files io/cplines io/csv-column-required io/validate-csv java/mac-clean-java-config java/mac-update-java-config java/update-java-config maven/build-deploy-all maven/build-mvn-package maven/mvn-deploy maven/update-mvn-config maven/upload-mvn-dependencies net/add-vlan-routes net/fwc-cli net/fwc-docker-policy net/mtr-netstat-conns net/ps-port net/scp-dir net/ssh-proxy net/sshctl nexus/nexus-assets-analyze nexus/nexus-installer nexus/nexus-maven-export nexus/nexus-maven-import nexus/nexus-snapshot-manager nginx/ngxconf-ctl powerdns/pdns-versions redis/redis-search security/authelia-crypto-hash security/ssl-del security/ssl-inst sqlldr/match-error-lnb sudo/sudoers-cli sys/cat-cli sys/copy-suffix sys/disk-size sys/patch-info sys/remove-service sys/ren-files sys/sys-info sys/vim-cli utils/autotail utils/canonical-status utils/check-number-inline utils/csv-count-checker utils/diff-file utils/grep-files utils/gz-ext-latest utils/modify-enc-str utils/replace-codeblock utils/replace-files utils/scp-con-gen utils/scriptctl utils/sna-files utils/ssh-con-gen utils/uuid-list"
+  installer_candidates="docker/install-docker install-htop install-maven-3.9.15 install-temurin-25-jdk install-temurin-27-jdk"
+  command_candidates="firewall-cmd-set-priority"
+  key_candidates="letsencrypt ymtech-internal"
+  step_candidates="sudoers remove-packages install-packages default-opts installers tools commands ssh-key"
+
+  # 2. 원격 GitHub catalogs.ini 다운로드 및 TTL(60초) 캐시 조회
+  local ini_file
+  ini_file="$(_sciectl_fetch_remote_catalogs_cached)" || return 0
+
+  # 카탈로그 후보 (catalogs.ini 섹션 목록)
+  local dynamic_cats
+  dynamic_cats="$(grep -E '^\[[a-zA-Z0-9_-]+\]' "$ini_file" 2>/dev/null | tr -d '[]' | tr '\n' ' ')"
+  [[ -n "$dynamic_cats" ]] && catalog_candidates="$dynamic_cats"
+
+  # catalogs.ini에 명시된 catalog_file 파일명 목록 추출
+  local -a cat_files=()
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^catalog_file[[:space:]]*=[[:space:]]*(.*) ]]; then
+      local cf="${BASH_REMATCH[1]}"
+      cf="$(echo "$cf" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      [[ -n "$cf" ]] && cat_files+=("$cf")
+    fi
+  done < "$ini_file"
+
+  if (( ${#cat_files[@]} == 0 )); then
+    local cid
+    for cid in $dynamic_cats; do
+      cat_files+=("${cid}.catalog")
+    done
+  fi
+
+  # 각 *.catalog 파일 캐시 확보
+  local -a cached_cat_paths=()
+  local f cached_f
+  for f in "${cat_files[@]}"; do
+    cached_f="$(_sciectl_fetch_remote_catalog_file_cached "$f")"
+    [[ -n "$cached_f" && -f "$cached_f" ]] && cached_cat_paths+=("$cached_f")
+  done
+
+  (( ${#cached_cat_paths[@]} > 0 )) || return 0
+
+  # --tool 후보는 *.catalog를 참조하지 않고 Canonical 전체 도구 캐시(canonical_tools.txt)만 사용
+  local canonical_file canonical_val parsed_insts parsed_cmds parsed_keys
+
+  canonical_file="$(_sciectl_fetch_remote_canonical_cache "canonical_tools.txt")" || canonical_file=""
+  if [[ -n "$canonical_file" && -f "$canonical_file" ]]; then
+    canonical_val="$(<"$canonical_file")"
+    [[ -n "${canonical_val//[[:space:]]/}" ]] && tool_candidates="$canonical_val"
+  fi
+
+  parsed_insts="$(_sciectl_parse_catalog_field "INSTALLERS" "${cached_cat_paths[@]}")"
+  canonical_file="$(_sciectl_fetch_remote_canonical_cache "canonical_installers.txt")" || canonical_file=""
+  canonical_val=""
+  [[ -n "$canonical_file" && -f "$canonical_file" ]] && canonical_val="$(<"$canonical_file")"
+  if [[ -n "${canonical_val//[[:space:]]/}" || -n "${parsed_insts//[[:space:]]/}" ]]; then
+    installer_candidates="$(printf '%s %s\n' "$canonical_val" "$parsed_insts" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')"
+  fi
+
+  parsed_cmds="$(_sciectl_parse_catalog_field "COMMANDS" "${cached_cat_paths[@]}")"
+  canonical_file="$(_sciectl_fetch_remote_canonical_cache "canonical_commands.txt")" || canonical_file=""
+  canonical_val=""
+  [[ -n "$canonical_file" && -f "$canonical_file" ]] && canonical_val="$(<"$canonical_file")"
+  if [[ -n "${canonical_val//[[:space:]]/}" || -n "${parsed_cmds//[[:space:]]/}" ]]; then
+    command_candidates="$(printf '%s %s\n' "$canonical_val" "$parsed_cmds" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')"
+  fi
+
+  parsed_keys="$(_sciectl_parse_catalog_field "SSH_KEYS" "${cached_cat_paths[@]}")"
+  canonical_file="$(_sciectl_fetch_remote_canonical_cache "canonical_keys.txt")" || canonical_file=""
+  canonical_val=""
+  [[ -n "$canonical_file" && -f "$canonical_file" ]] && canonical_val="$(<"$canonical_file")"
+  if [[ -n "${canonical_val//[[:space:]]/}" || -n "${parsed_keys//[[:space:]]/}" ]]; then
+    key_candidates="$(printf '%s %s\n' "$canonical_val" "$parsed_keys" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')"
+  fi
+}
+
+##
+# 지정된 카탈로그 목록(INCLUDES 상속 포함)으로부터 컴포넌트 후보군을 스코핑하여 로드합니다.
+# (원격 GitHub에서 캐시된 *.catalog 파일 사용)
+#
+# @param $1 {string} 카탈로그 ID 목록 (줄바꿈 또는 공백 구분)
+##
+_sciectl_load_catalog_scoped_candidates() {
+  local specified_cats="$1"
+
+  [[ -n "$specified_cats" ]] || return 0
+
+  local -A visited_cats=()
+  local -a cat_queue=( $specified_cats )
+
+  local -A scoped_tools_map=()
+  local -A scoped_insts_map=()
+  local -A scoped_cmds_map=()
+  local -A scoped_keys_map=()
+
+  while (( ${#cat_queue[@]} > 0 )); do
+    local cid="${cat_queue[0]}"
+    cat_queue=("${cat_queue[@]:1}")
+
+    [[ -n "$cid" ]] || continue
+    [[ -z "${visited_cats[$cid]:-}" ]] || continue
+    visited_cats["$cid"]=1
+
+    local cat_file
+    cat_file="$(_sciectl_fetch_remote_catalog_file_cached "$cid")"
+    [[ -n "$cat_file" && -f "$cat_file" ]] || continue
+
+    # 1. INCLUDES 상속 처리 (재귀 큐 삽입)
+    local inc_line
+    inc_line="$(grep -E '^INCLUDES=' "$cat_file" 2>/dev/null | sed 's/^INCLUDES=//' || true)"
+    if [[ -n "$inc_line" ]]; then
+      local -a inc_arr=()
+      IFS=',' read -ra inc_arr <<< "$inc_line"
+      local inc
+      for inc in "${inc_arr[@]}"; do
+        inc="$(echo "$inc" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if [[ -n "$inc" && -z "${visited_cats[$inc]:-}" ]]; then
+          cat_queue+=("$inc")
+        fi
+      done
+    fi
+
+    # 2. TOOLS
+    local c_tools
+    c_tools="$(_sciectl_parse_catalog_field "TOOLS" "$cat_file")"
+    local t
+    for t in $c_tools; do
+      scoped_tools_map["$t"]=1
+    done
+
+    # 3. INSTALLERS
+    local c_insts
+    c_insts="$(_sciectl_parse_catalog_field "INSTALLERS" "$cat_file")"
+    local i
+    for i in $c_insts; do
+      scoped_insts_map["$i"]=1
+    done
+
+    # 4. COMMANDS
+    local c_cmds
+    c_cmds="$(_sciectl_parse_catalog_field "COMMANDS" "$cat_file")"
+    local c
+    for c in $c_cmds; do
+      scoped_cmds_map["$c"]=1
+    done
+
+    # 5. SSH_KEYS
+    local c_keys
+    c_keys="$(_sciectl_parse_catalog_field "SSH_KEYS" "$cat_file")"
+    local k
+    for k in $c_keys; do
+      scoped_keys_map["$k"]=1
+    done
+  done
+
+  # 후보군을 스코핑된 목록으로 교체 (항목이 없으면 정확히 빈 문자열)
+  tool_candidates=""
+  (( ${#scoped_tools_map[@]} > 0 )) && tool_candidates="$(printf '%s\n' "${!scoped_tools_map[@]}" | sort | tr '\n' ' ')"
+  installer_candidates=""
+  (( ${#scoped_insts_map[@]} > 0 )) && installer_candidates="$(printf '%s\n' "${!scoped_insts_map[@]}" | sort | tr '\n' ' ')"
+  command_candidates=""
+  (( ${#scoped_cmds_map[@]} > 0 )) && command_candidates="$(printf '%s\n' "${!scoped_cmds_map[@]}" | sort | tr '\n' ' ')"
+  key_candidates=""
+  (( ${#scoped_keys_map[@]} > 0 )) && key_candidates="$(printf '%s\n' "${!scoped_keys_map[@]}" | sort | tr '\n' ' ')"
+}
+
+##
+# 특정 옵션에 대해 커맨드 라인 전체(COMP_WORDS) 및 현재 토큰에서 이미 사용된 값들을 수집합니다.
+#
+# @param $1 {string} 옵션명 (예: '--catalog', '--tool', '--installer', '--command', '--ssh-key', '--only', '--skip')
+# @param $2 {string} 현재 완성 중인 토큰 ($cur)
+#
+# @return 사용된 값 목록 (한 줄에 하나씩 출력)
+##
+_sciectl_get_used_values() {
+  local target_opt="$1"
+  local cur_token="${2:-}"
+  local -a used=()
+
+  # 1. COMP_WORDS 탐색 (현재 커서 단어 이전까지)
+  local i
+  for (( i=0; i < COMP_CWORD; i++ )); do
+    local w="${COMP_WORDS[i]}"
+    # --opt val 형태
+    if [[ "$w" == "$target_opt" ]]; then
+      local next_idx=$((i + 1))
+      if (( next_idx < COMP_CWORD )); then
+        local next_val="${COMP_WORDS[next_idx]}"
+        if [[ "$next_val" != --* ]]; then
+          local -a parts=()
+          IFS=',' read -ra parts <<< "$next_val"
+          local p
+          for p in "${parts[@]}"; do
+            p="$(echo "$p" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            [[ -n "$p" ]] && used+=("$p")
+          done
+        fi
+      fi
+    # --opt=val 형태
+    elif [[ "$w" == "${target_opt}="* ]]; then
+      local val="${w#${target_opt}=}"
+      local -a parts=()
+      IFS=',' read -ra parts <<< "$val"
+      local p
+      for p in "${parts[@]}"; do
+        p="$(echo "$p" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        [[ -n "$p" ]] && used+=("$p")
+      done
+    fi
+  done
+
+  # 2. 현재 토큰 내의 콤마 앞부분 (이미 입력 확정된 값들)
+  local cur_val="$cur_token"
+  [[ "$cur_val" == "${target_opt}="* ]] && cur_val="${cur_val#${target_opt}=}"
+  if [[ "$cur_val" == *,* ]]; then
+    local leading="${cur_val%,*}"
+    local -a parts=()
+    IFS=',' read -ra parts <<< "$leading"
+    local p
+    for p in "${parts[@]}"; do
+      p="$(echo "$p" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      [[ -n "$p" ]] && used+=("$p")
+    done
+  fi
+
+  printf '%s\n' "${used[@]}" | sort -u
+}
+
+##
+# 전체 후보 목록에서 이미 사용된 값들을 제외한 남은 후보군을 반환합니다.
+#
+# @param $1 {string} 전체 후보 단어 목록 (공백 구분)
+# @param $2 {string} 옵션명 (예: '--catalog')
+# @param $3 {string} 현재 완성 중인 토큰 ($cur)
+#
+# @return 사용되지 않은 후보 단어 목록 (공백 구분 문자열)
+##
+_sciectl_filter_candidates() {
+  local all_candidates="$1"
+  local target_opt="$2"
+  local cur_token="${3:-}"
+
+  local used_str
+  used_str="$(_sciectl_get_used_values "$target_opt" "$cur_token")"
+  if [[ -z "$used_str" ]]; then
+    printf '%s\n' "$all_candidates"
+    return 0
+  fi
+
+  local -A used_map=()
+  local u
+  while IFS= read -r u; do
+    [[ -n "$u" ]] && used_map["$u"]=1
+  done <<< "$used_str"
+
+  local -a filtered=()
+  local c
+  for c in $all_candidates; do
+    if [[ -z "${used_map[$c]:-}" ]]; then
+      filtered+=("$c")
+    fi
+  done
+
+  printf '%s\n' "${filtered[*]}"
+}
+
+##
+# 이미 입력된 단일 옵션 및 상호 배타적 옵션(--local/--remote, --only/--skip 등)을
+# 옵션 플래그 후보 목록에서 제외합니다. (콤마 다중 입력이 가능한 컴포넌트 옵션은 반복 허용)
+#
+# @param $1 {string} 전체 옵션 후보 목록 (공백 구분)
+#
+# @return 필터링된 옵션 목록 (공백 구분 문자열)
+##
+_sciectl_filter_used_options() {
+  local all_opts="$1"
+  local -A excluded_opts=()
+  local i w opt_name
+
+  for (( i=1; i < COMP_CWORD; i++ )); do
+    w="${COMP_WORDS[i]:-}"
+    [[ "$w" == --* ]] || continue
+    opt_name="${w%%=*}"
+
+    case "$opt_name" in
+      --catalog|--tool|--installer|--command|--ssh-key)
+        # 반복 지정 가능한 컴포넌트 옵션은 제외하지 않음
+        ;;
+      --local)
+        excluded_opts["--local"]=1
+        excluded_opts["--remote"]=1
+        ;;
+      --remote)
+        excluded_opts["--remote"]=1
+        excluded_opts["--local"]=1
+        ;;
+      --only)
+        excluded_opts["--only"]=1
+        excluded_opts["--skip"]=1
+        ;;
+      --skip)
+        excluded_opts["--skip"]=1
+        excluded_opts["--only"]=1
+        ;;
+      --no-update)
+        excluded_opts["--no-update"]=1
+        excluded_opts["--force-update"]=1
+        ;;
+      --force-update)
+        excluded_opts["--force-update"]=1
+        excluded_opts["--no-update"]=1
+        ;;
+      *)
+        excluded_opts["$opt_name"]=1
+        ;;
+    esac
+  done
+
+  local -a remaining=()
+  local opt
+  for opt in $all_opts; do
+    if [[ -z "${excluded_opts[$opt]:-}" ]]; then
+      remaining+=("$opt")
+    fi
+  done
+
+  printf '%s\n' "${remaining[*]}"
+}
+
+##
+# 콤마(,)로 구분된 다중 값 입력 시 마지막 토큰 기준으로 자동 완성을 수행합니다.
+# 이미 입력된 값은 후보에서 자동으로 제외(중복 제안 금지)합니다.
+#
+# @param $1 {string} 후보 단어 목록 (공백 구분)
+# @param $2 {string} 현재 입력 중인 값 부분
+# @param $3 {string} 옵션 접두사 (예: '--catalog=' 또는 '')
+# @param $4 {string} 옵션 식별자 (예: '--catalog', 중복 제외 필터링용)
+# @param $5 {string} 매칭 모드 ('prefix' | 'prefix_or_substr', 기본값: 'prefix')
+#
+# @return COMPREPLY 배열 설정
+##
+_sciectl_complete_csv_values() {
+  local candidates="$1"
+  local val_cur="$2"
+  local opt_prefix="${3:-}"
+  local opt_name="${4:-}"
+  local match_mode="${5:-prefix}"
+
+  # 콤마로 연결 가능한 다중 값 옵션이므로 완성 후 자동 공백 추가 방지
+  compopt -o nospace 2>/dev/null || true
+
+  local active_candidates="$candidates"
+  if [[ -n "$opt_name" ]]; then
+    active_candidates="$(_sciectl_filter_candidates "$candidates" "$opt_name" "$val_cur")"
+  fi
+
+  local prefix="$opt_prefix"
+  local target_part="$val_cur"
+  if [[ "$val_cur" == *,* ]]; then
+    prefix="${opt_prefix}${val_cur%,*},"
+    target_part="${val_cur##*,}"
+  fi
+
+  local item
+  local matched_count=0
+  while IFS= read -r item; do
+    if [[ -n "$item" ]]; then
+      COMPREPLY+=("${prefix}${item}")
+      ((matched_count++))
+    fi
+  done < <(compgen -W "$active_candidates" -- "$target_part")
+
+  if (( matched_count == 0 )) && [[ "$match_mode" == "prefix_or_substr" && -n "$target_part" ]]; then
+    for item in $active_candidates; do
+      if [[ "$item" == *"$target_part"* ]]; then
+        COMPREPLY+=("${prefix}${item}")
+      fi
+    done
+  fi
+}
+
+##
+# 로컬 매니페스트에서 현재 설치된 도구 및 등록된 SSH 공개키 후보군을 즉시 로드합니다.
+#
+# @return tool_candidates, key_candidates 갱신 (설치 항목이 있는 경우)
+##
+_sciectl_load_installed_candidates() {
+  local -a inst_tools=()
+  local -a inst_keys=()
+  local dir mf val
+
+  for dir in "${XDG_STATE_HOME:-$HOME/.local/state}/sciectl/installed/tools" "/var/lib/sciectl/installed/tools"; do
+    [[ -d "$dir" ]] || continue
+    for mf in "${dir}"/*.meta; do
+      [[ -f "$mf" ]] || continue
+      val="$(grep -m1 '^TOOL_ID=' "$mf" 2>/dev/null | cut -d'=' -f2-)"
+      [[ -n "$val" ]] && inst_tools+=("$val")
+    done
+  done
+
+  local kdir="${XDG_STATE_HOME:-$HOME/.local/state}/sciectl/installed/keys"
+  if [[ -d "$kdir" ]]; then
+    for mf in "${kdir}"/*.meta; do
+      [[ -f "$mf" ]] || continue
+      val="$(grep -m1 '^KEY_ID=' "$mf" 2>/dev/null | cut -d'=' -f2-)"
+      [[ -n "$val" ]] && inst_keys+=("$val")
+    done
+  fi
+
+  if (( ${#inst_tools[@]} > 0 )); then
+    tool_candidates="$(printf '%s\n' "${inst_tools[@]}" | sort -u | tr '\n' ' ')"
+  fi
+  if (( ${#inst_keys[@]} > 0 )); then
+    key_candidates="$(printf '%s\n' "${inst_keys[@]}" | sort -u | tr '\n' ' ')"
+  fi
+}
+
+##
+# sciectl 명령어에 대한 Bash 자동 완성 처리 함수
+#
+# @param $1 {string} 명령어 이름 (Command name)
+# @param $2 {string} 현재 커서에서 완성 중인 단어 (Current word)
+# @param $3 {string} 직전 단어 (Previous word)
+#
+# @return COMPREPLY 배열 설정
+##
+_sciectl_completion() {
+  local cur prev
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]:-}"
+  prev="${COMP_WORDS[COMP_CWORD-1]:-}"
+
+  # 기본적으로는 공백 추가 활성화 (옵션, 서브커맨드 등 일반 단어 완성 시)
+  compopt +o nospace 2>/dev/null || true
+
+  local -a subcommands=("install" "update" "remove" "list" "info" "refresh" "--help")
+
+  # 첫 번째 인자 완성 (원격 조회 없이 0ms 즉시 응답)
+  if (( COMP_CWORD == 1 )); then
+    if [[ "$cur" == --* ]]; then
+      local -a top_opts=(
+        "--catalog" "--tool" "--installer" "--command" "--ssh-key"
+        "--only" "--skip" "--user" "--target" "--local" "--remote"
+        "--no-update" "--force-update" "--rebuild" "--version"
+        "--yes" "--force" "--dry-run" "--all" "--no-default-opts" "--help"
+      )
+      COMPREPLY=( $(compgen -W "${top_opts[*]}" -- "$cur") )
+    else
+      COMPREPLY=( $(compgen -W "${subcommands[*]}" -- "$cur") )
+    fi
+    return 0
+  fi
+
+  local catalog_candidates=""
+  local installer_candidates=""
+  local command_candidates=""
+  local key_candidates=""
+  local step_candidates=""
+  local tool_candidates=""
+
+  _sciectl_load_candidates
+
+  local subcmd="${COMP_WORDS[1]:-}"
+  if [[ "$subcmd" == "--rebuild" ]]; then
+    subcmd="rebuild"
+  elif [[ "$subcmd" == --* ]]; then
+    subcmd="install"
+  fi
+
+  case "$subcmd" in
+    install)
+      # [방안 A] 선행 --catalog 옵션이 지정된 경우, 해당 카탈로그(및 INCLUDES 상속) 컴포넌트로 후보군 스코핑
+      local specified_catalogs
+      specified_catalogs="$(_sciectl_get_used_values "--catalog" "")"
+      if [[ -n "$specified_catalogs" ]]; then
+        _sciectl_load_catalog_scoped_candidates "$specified_catalogs"
+      fi
+
+      # 옵션 플래그 동적 구성: --catalog 지정 시 실제 정의된 컴포넌트 옵션만 선별 제안
+      local -a install_opts=("--catalog")
+      if [[ -n "$specified_catalogs" ]]; then
+        [[ -n "${tool_candidates//[[:space:]]/}" ]] && install_opts+=("--tool")
+        [[ -n "${installer_candidates//[[:space:]]/}" ]] && install_opts+=("--installer")
+        [[ -n "${command_candidates//[[:space:]]/}" ]] && install_opts+=("--command")
+        [[ -n "${key_candidates//[[:space:]]/}" ]] && install_opts+=("--ssh-key")
+      else
+        install_opts+=("--tool" "--installer" "--command" "--ssh-key")
+      fi
+
+      install_opts+=(
+        "--only" "--skip" "--user" "--target" "--local" "--remote"
+        "--no-update" "--force-update" "--rebuild" "--version"
+        "--yes" "--force" "--dry-run" "--all" "--no-default-opts" "--help"
+      )
+
+      case "$cur" in
+        --catalog=*)
+          _sciectl_complete_csv_values "$catalog_candidates" "${cur#--catalog=}" "--catalog=" "--catalog" "prefix_or_substr"
+          return 0
+          ;;
+        --tool=*)
+          _sciectl_complete_csv_values "$tool_candidates" "${cur#--tool=}" "--tool=" "--tool" "prefix_or_substr"
+          return 0
+          ;;
+        --installer=*)
+          _sciectl_complete_csv_values "$installer_candidates" "${cur#--installer=}" "--installer=" "--installer" "prefix_or_substr"
+          return 0
+          ;;
+        --command=*)
+          _sciectl_complete_csv_values "$command_candidates" "${cur#--command=}" "--command=" "--command" "prefix_or_substr"
+          return 0
+          ;;
+        --ssh-key=*)
+          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key" "prefix_or_substr"
+          return 0
+          ;;
+        --only=*)
+          _sciectl_complete_csv_values "$step_candidates" "${cur#--only=}" "--only=" "--only"
+          return 0
+          ;;
+        --skip=*)
+          _sciectl_complete_csv_values "$step_candidates" "${cur#--skip=}" "--skip=" "--skip"
+          return 0
+          ;;
+        --target=*)
+          _sciectl_complete_csv_values "local global" "${cur#--target=}" "--target="
+          return 0
+          ;;
+      esac
+
+      case "$prev" in
+        --catalog)
+          _sciectl_complete_csv_values "$catalog_candidates" "$cur" "" "--catalog" "prefix_or_substr"
+          return 0
+          ;;
+        --tool)
+          _sciectl_complete_csv_values "$tool_candidates" "$cur" "" "--tool" "prefix_or_substr"
+          return 0
+          ;;
+        --installer)
+          _sciectl_complete_csv_values "$installer_candidates" "$cur" "" "--installer" "prefix_or_substr"
+          return 0
+          ;;
+        --command)
+          _sciectl_complete_csv_values "$command_candidates" "$cur" "" "--command" "prefix_or_substr"
+          return 0
+          ;;
+        --ssh-key)
+          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key" "prefix_or_substr"
+          return 0
+          ;;
+        --only)
+          _sciectl_complete_csv_values "$step_candidates" "$cur" "" "--only"
+          return 0
+          ;;
+        --skip)
+          _sciectl_complete_csv_values "$step_candidates" "$cur" "" "--skip"
+          return 0
+          ;;
+        --target)
+          COMPREPLY=( $(compgen -W "local global" -- "$cur") )
+          return 0
+          ;;
+        --user)
+          COMPREPLY=( $(compgen -u -- "$cur") )
+          return 0
+          ;;
+      esac
+
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${install_opts[*]}")" -- "$cur") )
+      return 0
+      ;;
+
+    update|remove)
+      _sciectl_load_installed_candidates
+      local specified_catalogs
+      specified_catalogs="$(_sciectl_get_used_values "--catalog" "")"
+      if [[ -n "$specified_catalogs" ]]; then
+        _sciectl_load_catalog_scoped_candidates "$specified_catalogs"
+      fi
+
+      local -a manage_opts=("--catalog")
+      if [[ -n "$specified_catalogs" ]]; then
+        [[ -n "${tool_candidates//[[:space:]]/}" ]] && manage_opts+=("--tool")
+        [[ -n "${key_candidates//[[:space:]]/}" ]] && manage_opts+=("--ssh-key")
+      else
+        manage_opts+=("--tool" "--ssh-key")
+      fi
+      manage_opts+=("--target" "--local" "--remote" "--repo-dir" "--tui" "--no-tui" "--no-update" "--force-update" "--yes" "--dry-run" "--version" "--help")
+      [[ "$subcmd" == "update" ]] && manage_opts+=("--force")
+
+      case "$cur" in
+        --catalog=*)
+          _sciectl_complete_csv_values "$catalog_candidates" "${cur#--catalog=}" "--catalog=" "--catalog" "prefix_or_substr"
+          return 0
+          ;;
+        --tool=*)
+          _sciectl_complete_csv_values "$tool_candidates" "${cur#--tool=}" "--tool=" "--tool" "prefix_or_substr"
+          return 0
+          ;;
+        --ssh-key=*)
+          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key" "prefix_or_substr"
+          return 0
+          ;;
+        --target=*)
+          COMPREPLY=( $(compgen -W "local global" -- "${cur#--target=}") )
+          return 0
+          ;;
+      esac
+      case "$prev" in
+        --catalog)
+          _sciectl_complete_csv_values "$catalog_candidates" "$cur" "" "--catalog" "prefix_or_substr"
+          return 0
+          ;;
+        --tool)
+          _sciectl_complete_csv_values "$tool_candidates" "$cur" "" "--tool" "prefix_or_substr"
+          return 0
+          ;;
+        --ssh-key)
+          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key" "prefix_or_substr"
+          return 0
+          ;;
+        --target)
+          COMPREPLY=( $(compgen -W "local global" -- "$cur") )
+          return 0
+          ;;
+      esac
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${manage_opts[*]}")" -- "$cur") )
+      return 0
+      ;;
+
+    refresh)
+      local -a refresh_opts=("--local" "--remote" "--repo-dir" "--tui" "--no-tui" "--no-update" "--force-update" "--version" "--help")
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${refresh_opts[*]}")" -- "$cur") )
+      return 0
+      ;;
+    rebuild)
+      local -a rebuild_opts=("--dry-run" "--local" "--remote" "--repo-dir" "--tui" "--no-tui" "--no-update" "--force-update" "--version" "--help")
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${rebuild_opts[*]}")" -- "$cur") )
+      return 0
+      ;;
+
+    list)
+      if [[ " ${COMP_WORDS[*]} " == *" --installed "* ]]; then
+        _sciectl_load_installed_candidates
+      fi
+      local -a list_opts=("--type" "--installed" "--tool" "--ssh-key" "--target" "--orderby" "--local" "--remote" "--repo-dir" "--tui" "--no-tui" "--no-update" "--force-update" "--version" "--help")
+      case "$cur" in
+        --type=*)
+          COMPREPLY=( $(compgen -W "all catalogs tools installers commands keys" -- "${cur#--type=}") )
+          return 0
+          ;;
+        --tool=*)
+          _sciectl_complete_csv_values "$tool_candidates" "${cur#--tool=}" "--tool=" "--tool" "prefix_or_substr"
+          return 0
+          ;;
+        --ssh-key=*)
+          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key" "prefix_or_substr"
+          return 0
+          ;;
+        --target=*)
+          COMPREPLY=( $(compgen -W "local global" -- "${cur#--target=}") )
+          return 0
+          ;;
+        --orderby=*)
+          COMPREPLY=( $(compgen -W "id id/asc id/desc time time/asc time/desc" -- "${cur#--orderby=}") )
+          return 0
+          ;;
+      esac
+      case "$prev" in
+        --type)
+          COMPREPLY=( $(compgen -W "all catalogs tools installers commands keys" -- "$cur") )
+          return 0
+          ;;
+        --tool)
+          _sciectl_complete_csv_values "$tool_candidates" "$cur" "" "--tool" "prefix_or_substr"
+          return 0
+          ;;
+        --ssh-key)
+          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key" "prefix_or_substr"
+          return 0
+          ;;
+        --target)
+          COMPREPLY=( $(compgen -W "local global" -- "$cur") )
+          return 0
+          ;;
+        --orderby)
+          COMPREPLY=( $(compgen -W "id id/asc id/desc time time/asc time/desc" -- "$cur") )
+          return 0
+          ;;
+      esac
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${list_opts[*]}")" -- "$cur") )
+      return 0
+      ;;
+
+    info)
+      # 선행 --catalog 옵션이 지정된 경우, 해당 카탈로그 컴포넌트로 후보군 스코핑
+      local specified_catalogs
+      specified_catalogs="$(_sciectl_get_used_values "--catalog" "")"
+      if [[ -n "$specified_catalogs" ]]; then
+        _sciectl_load_catalog_scoped_candidates "$specified_catalogs"
+      fi
+
+      local -a info_opts=("--catalog")
+      if [[ -n "$specified_catalogs" ]]; then
+        [[ -n "${tool_candidates//[[:space:]]/}" ]] && info_opts+=("--tool")
+        [[ -n "${installer_candidates//[[:space:]]/}" ]] && info_opts+=("--installer")
+        [[ -n "${command_candidates//[[:space:]]/}" ]] && info_opts+=("--command")
+        [[ -n "${key_candidates//[[:space:]]/}" ]] && info_opts+=("--ssh-key")
+      else
+        info_opts+=("--tool" "--installer" "--command" "--ssh-key")
+      fi
+      info_opts+=("--local" "--remote" "--repo-dir" "--tui" "--no-tui" "--no-update" "--force-update" "--version" "--help")
+
+      case "$cur" in
+        --catalog=*)
+          _sciectl_complete_csv_values "$catalog_candidates" "${cur#--catalog=}" "--catalog=" "--catalog" "prefix_or_substr"
+          return 0
+          ;;
+        --tool=*)
+          _sciectl_complete_csv_values "$tool_candidates" "${cur#--tool=}" "--tool=" "--tool" "prefix_or_substr"
+          return 0
+          ;;
+        --installer=*)
+          _sciectl_complete_csv_values "$installer_candidates" "${cur#--installer=}" "--installer=" "--installer" "prefix_or_substr"
+          return 0
+          ;;
+        --command=*)
+          _sciectl_complete_csv_values "$command_candidates" "${cur#--command=}" "--command=" "--command" "prefix_or_substr"
+          return 0
+          ;;
+        --ssh-key=*)
+          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key" "prefix_or_substr"
+          return 0
+          ;;
+      esac
+      case "$prev" in
+        --catalog)
+          _sciectl_complete_csv_values "$catalog_candidates" "$cur" "" "--catalog" "prefix_or_substr"
+          return 0
+          ;;
+        --tool)
+          _sciectl_complete_csv_values "$tool_candidates" "$cur" "" "--tool" "prefix_or_substr"
+          return 0
+          ;;
+        --installer)
+          _sciectl_complete_csv_values "$installer_candidates" "$cur" "" "--installer" "prefix_or_substr"
+          return 0
+          ;;
+        --command)
+          _sciectl_complete_csv_values "$command_candidates" "$cur" "" "--command" "prefix_or_substr"
+          return 0
+          ;;
+        --ssh-key)
+          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key" "prefix_or_substr"
+          return 0
+          ;;
+      esac
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${info_opts[*]}")" -- "$cur") )
+      return 0
+      ;;
+  esac
+}
+
+complete -F _sciectl_completion sciectl ./sciectl
