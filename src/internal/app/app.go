@@ -1,0 +1,874 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+
+	"github.com/gdamore/tcell/v2"
+	"github.com/parkjunhong/sciectl/src/internal/catalog"
+	"github.com/parkjunhong/sciectl/src/internal/config"
+	"github.com/parkjunhong/sciectl/src/internal/input"
+	"github.com/parkjunhong/sciectl/src/internal/rebuild"
+	"github.com/parkjunhong/sciectl/src/internal/selfupdate"
+	"github.com/parkjunhong/sciectl/src/internal/tx"
+	"github.com/parkjunhong/sciectl/src/internal/ui"
+)
+
+// Options configures initial TUI startup behavior.
+type Options struct {
+	InitialTab   ui.TabID
+	Screen       tcell.Screen // Optional injected screen (e.g. SimulationScreen in tests)
+	WaitForEnter bool
+	Stdin        io.Reader
+	Stdout       io.Writer
+}
+
+// App manages the tcell/v2 TUI event loop, state, background goroutines, and Suspend/Resume transactions.
+type App struct {
+	cfg         *config.RuntimeConfig
+	engine      *tx.Engine
+	selfUpdater *selfupdate.Updater
+	opts        Options
+	state       *State
+	theme       ui.Theme
+	screen      tcell.Screen
+	lastLayout  ui.Layout
+	redrawCh    chan struct{}
+	wg          sync.WaitGroup
+}
+
+// New constructs a new TUI App instance.
+func New(cfg *config.RuntimeConfig, eng *tx.Engine, updater *selfupdate.Updater, opts Options) *App {
+	if opts.Stdin == nil {
+		opts.Stdin = os.Stdin
+	}
+	if opts.Stdout == nil {
+		opts.Stdout = os.Stdout
+	}
+	return &App{
+		cfg:         cfg,
+		engine:      eng,
+		selfUpdater: updater,
+		opts:        opts,
+		state:       newState(cfg, opts.InitialTab),
+		theme:       ui.DefaultTheme(),
+		redrawCh:    make(chan struct{}, 1),
+	}
+}
+
+func (a *App) notifyRedraw() {
+	select {
+	case a.redrawCh <- struct{}{}:
+	default:
+	}
+}
+
+// Run initializes tcell.Screen and runs the TUI event loop until exit or cancellation.
+func (a *App) Run(parentCtx context.Context) error {
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	var screen tcell.Screen
+	if a.opts.Screen != nil {
+		screen = a.opts.Screen
+	} else {
+		var err error
+		screen, err = tcell.NewScreen()
+		if err != nil {
+			return fmt.Errorf("터미널 화면 초기화 실패: %w", err)
+		}
+		if err := screen.Init(); err != nil {
+			return fmt.Errorf("tcell 초기화 실패: %w", err)
+		}
+		defer screen.Fini()
+	}
+	a.screen = screen
+	screen.SetStyle(a.theme.Base)
+	screen.EnableMouse()
+	screen.Clear()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	evCh := make(chan tcell.Event, 64)
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		for {
+			ev := screen.PollEvent()
+			if ev == nil {
+				return
+			}
+			select {
+			case evCh <- ev:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	// Trigger initial non-blocking background data loads.
+	a.loadInstalledAsync(ctx, true)
+	a.loadCatalogsAsync(ctx)
+	a.loadComponentsAsync(ctx)
+
+	a.draw()
+
+	for {
+		select {
+		case <-ctx.Done():
+			cancel()
+			a.wg.Wait()
+			return nil
+		case <-sigCh:
+			cancel()
+			a.wg.Wait()
+			return nil
+		case <-a.redrawCh:
+			a.draw()
+		case ev := <-evCh:
+			if a.handleEvent(ctx, ev) {
+				cancel()
+				a.wg.Wait()
+				return nil
+			}
+			a.draw()
+		}
+	}
+}
+
+func (a *App) draw() {
+	vm := a.state.BuildViewModel(a.cfg, a.engine.Source())
+	a.lastLayout = ui.Render(a.screen, vm, a.theme)
+	a.screen.Show()
+}
+
+func (a *App) hitZones() input.HitZones {
+	hz := input.HitZones{
+		ListRect: input.Rect{
+			X: a.lastLayout.LeftPane.X,
+			Y: a.lastLayout.LeftPane.Y,
+			W: a.lastLayout.LeftPane.W,
+			H: a.lastLayout.LeftPane.H,
+		},
+		ListHeaderH: 2,
+		PreviewRect: input.Rect{
+			X: a.lastLayout.RightPane.X,
+			Y: a.lastLayout.RightPane.Y,
+			W: a.lastLayout.RightPane.W,
+			H: a.lastLayout.RightPane.H,
+		},
+	}
+	for i := 0; i < 4; i++ {
+		tb := a.lastLayout.TabBoxes[i]
+		hz.TabRects[i] = input.Rect{X: tb.X, Y: tb.Y, W: tb.W, H: tb.H}
+	}
+	return hz
+}
+
+// handleEvent processes a single tcell event; returns true when the app should exit.
+func (a *App) handleEvent(ctx context.Context, ev tcell.Event) bool {
+	switch e := ev.(type) {
+	case *tcell.EventResize:
+		a.screen.Sync()
+		return false
+	case *tcell.EventMouse:
+		return a.handleMouse(ctx, e)
+	case *tcell.EventKey:
+		return a.handleKey(ctx, e)
+	default:
+		return false
+	}
+}
+
+func (a *App) handleMouse(ctx context.Context, ev *tcell.EventMouse) bool {
+	a.state.mu.RLock()
+	modal := a.state.activeModal
+	a.state.mu.RUnlock()
+	if modal != ui.ModalNone {
+		return false
+	}
+
+	hit := input.HitTest(ev, a.hitZones())
+	switch hit.Target {
+	case input.MouseTargetTab:
+		a.switchTab(ctx, ui.TabID(hit.TabIndex))
+	case input.MouseTargetPreview:
+		if hit.Action == input.ActionScrollPreviewUp {
+			a.scrollPreview(-2)
+		} else if hit.Action == input.ActionScrollPreviewDown {
+			a.scrollPreview(2)
+		}
+	case input.MouseTargetListRow:
+		if hit.Action == input.ActionMoveUp {
+			a.moveCursor(ctx, -1)
+		} else if hit.Action == input.ActionMoveDown {
+			a.moveCursor(ctx, 1)
+		} else {
+			a.selectListRow(ctx, hit.RowIndex)
+		}
+	}
+	return false
+}
+
+func (a *App) handleKey(ctx context.Context, ev *tcell.EventKey) bool {
+	if ev.Key() == tcell.KeyCtrlC {
+		return true
+	}
+
+	a.state.mu.RLock()
+	modal := a.state.activeModal
+	searching := a.state.searchActive
+	a.state.mu.RUnlock()
+
+	if modal != ui.ModalNone {
+		return a.handleModalKey(ctx, modal, ev)
+	}
+	if searching {
+		return a.handleSearchKey(ctx, ev)
+	}
+
+	kr := input.MapKey(ev)
+	switch kr.Action {
+	case input.ActionQuit, input.ActionInterrupt:
+		return true
+	case input.ActionHelp:
+		a.state.mu.Lock()
+		a.state.activeModal = ui.ModalHelp
+		a.state.mu.Unlock()
+	case input.ActionTab1:
+		a.switchTab(ctx, ui.TabInstalled)
+	case input.ActionTab2:
+		a.switchTab(ctx, ui.TabCatalogs)
+	case input.ActionTab3:
+		a.switchTab(ctx, ui.TabComponents)
+	case input.ActionTab4:
+		a.switchTab(ctx, ui.TabMaintenance)
+	case input.ActionTabNext:
+		a.state.mu.RLock()
+		next := ui.TabID((int(a.state.activeTab) + 1) % 4)
+		a.state.mu.RUnlock()
+		a.switchTab(ctx, next)
+	case input.ActionTabPrev:
+		a.state.mu.RLock()
+		prev := ui.TabID((int(a.state.activeTab) + 3) % 4)
+		a.state.mu.RUnlock()
+		a.switchTab(ctx, prev)
+	case input.ActionMoveUp:
+		a.moveCursor(ctx, -1)
+	case input.ActionMoveDown:
+		a.moveCursor(ctx, 1)
+	case input.ActionPageUp:
+		a.moveCursor(ctx, -10)
+	case input.ActionPageDown:
+		a.moveCursor(ctx, 10)
+	case input.ActionHome:
+		a.moveCursor(ctx, -100000)
+	case input.ActionEnd:
+		a.moveCursor(ctx, 100000)
+	case input.ActionScrollPreviewUp:
+		a.scrollPreview(-3)
+	case input.ActionScrollPreviewDown:
+		a.scrollPreview(3)
+	case input.ActionSearchStart:
+		a.state.mu.Lock()
+		a.state.searchActive = true
+		a.state.mu.Unlock()
+	case input.ActionCancel:
+		a.state.mu.Lock()
+		a.state.searchQuery = ""
+		a.state.statusMessage = ""
+		a.state.mu.Unlock()
+	default:
+		a.handleTabAction(ctx, kr.Action)
+	}
+	return false
+}
+
+func (a *App) handleSearchKey(ctx context.Context, ev *tcell.EventKey) bool {
+	switch ev.Key() {
+	case tcell.KeyEscape:
+		a.state.mu.Lock()
+		a.state.searchActive = false
+		a.state.searchQuery = ""
+		a.state.mu.Unlock()
+	case tcell.KeyEnter:
+		a.state.mu.Lock()
+		a.state.searchActive = false
+		a.state.mu.Unlock()
+		a.onCursorChanged(ctx)
+	case tcell.KeyBackspace, tcell.KeyBackspace2:
+		a.state.mu.Lock()
+		runes := []rune(a.state.searchQuery)
+		if len(runes) > 0 {
+			a.state.searchQuery = string(runes[:len(runes)-1])
+		}
+		a.state.mu.Unlock()
+	case tcell.KeyRune:
+		a.state.mu.Lock()
+		a.state.searchQuery += string(ev.Rune())
+		a.state.mu.Unlock()
+	}
+	return false
+}
+
+func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.EventKey) bool {
+	if modal == ui.ModalHelp {
+		kr := input.MapKey(ev)
+		if kr.Action == input.ActionCancel || kr.Action == input.ActionHelp || kr.Action == input.ActionQuit || ev.Key() == tcell.KeyEnter {
+			a.state.mu.Lock()
+			a.state.activeModal = ui.ModalNone
+			a.state.mu.Unlock()
+		}
+		return false
+	}
+
+	if modal == ui.ModalTxOptions {
+		a.state.mu.Lock()
+		editing := a.state.txModal.EditingUser
+		a.state.mu.Unlock()
+		if editing {
+			switch ev.Key() {
+			case tcell.KeyEnter, tcell.KeyEscape:
+				a.state.mu.Lock()
+				a.state.txModal.EditingUser = false
+				a.state.mu.Unlock()
+			case tcell.KeyBackspace, tcell.KeyBackspace2:
+				a.state.mu.Lock()
+				runes := []rune(a.state.txModal.TargetUser)
+				if len(runes) > 0 {
+					a.state.txModal.TargetUser = string(runes[:len(runes)-1])
+				}
+				a.state.mu.Unlock()
+			case tcell.KeyRune:
+				a.state.mu.Lock()
+				a.state.txModal.TargetUser += string(ev.Rune())
+				a.state.mu.Unlock()
+			}
+			return false
+		}
+
+		kr := input.MapKey(ev)
+		switch kr.Action {
+		case input.ActionCancel:
+			a.state.mu.Lock()
+			a.state.activeModal = ui.ModalNone
+			a.state.mu.Unlock()
+		case input.ActionMoveUp:
+			a.state.mu.Lock()
+			if a.state.txModal.FocusRow > 0 {
+				a.state.txModal.FocusRow--
+			}
+			a.state.mu.Unlock()
+		case input.ActionMoveDown:
+			a.state.mu.Lock()
+			if a.state.txModal.FocusRow < 11 {
+				a.state.txModal.FocusRow++
+			}
+			a.state.mu.Unlock()
+		case input.ActionToggleSelect:
+			a.state.mu.Lock()
+			row := a.state.txModal.FocusRow
+			switch {
+			case row >= 0 && row < 8:
+				a.state.txModal.StepEnabled[row] = !a.state.txModal.StepEnabled[row]
+			case row == 8:
+				if a.state.txModal.TargetScope == "local" {
+					a.state.txModal.TargetScope = "global"
+				} else {
+					a.state.txModal.TargetScope = "local"
+				}
+			case row == 9:
+				a.state.txModal.EditingUser = true
+			case row == 10:
+				a.state.txModal.DryRun = !a.state.txModal.DryRun
+			case row == 11:
+				a.state.txModal.ForceOverwrite = !a.state.txModal.ForceOverwrite
+			}
+			a.state.mu.Unlock()
+		case input.ActionConfirm:
+			a.state.mu.Lock()
+			if a.state.pendingPlan != nil {
+				a.state.confirmModal = ui.ConfirmModalState{
+					Title: "Transaction Summary 최종 확인",
+					Lines: formatSummaryLines(a.state.pendingPlan, a.state.txModal),
+				}
+				a.state.activeModal = ui.ModalConfirm
+			} else {
+				a.state.activeModal = ui.ModalNone
+			}
+			a.state.mu.Unlock()
+		}
+		return false
+	}
+
+	if modal == ui.ModalConfirm {
+		kr := input.MapKey(ev)
+		switch kr.Action {
+		case input.ActionCancel:
+			a.state.mu.Lock()
+			a.state.activeModal = ui.ModalNone
+			a.state.pendingKind = pendingNone
+			a.state.mu.Unlock()
+		case input.ActionConfirm:
+			a.executePendingSuspended(ctx)
+		}
+		return false
+	}
+
+	return false
+}
+
+func (a *App) switchTab(ctx context.Context, tab ui.TabID) {
+	a.state.mu.Lock()
+	a.state.activeTab = tab
+	a.state.previewScroll = 0
+	a.state.searchActive = false
+	a.state.mu.Unlock()
+	a.onCursorChanged(ctx)
+}
+
+func (a *App) scrollPreview(delta int) {
+	a.state.mu.Lock()
+	a.state.previewScroll += delta
+	if a.state.previewScroll < 0 {
+		a.state.previewScroll = 0
+	}
+	a.state.mu.Unlock()
+}
+
+func (a *App) moveCursor(ctx context.Context, delta int) {
+	a.state.mu.Lock()
+	switch a.state.activeTab {
+	case ui.TabInstalled:
+		n := len(a.state.filteredInstalledLocked())
+		a.state.installedCursor = clampCursor(a.state.installedCursor+delta, n)
+	case ui.TabCatalogs:
+		n := len(a.state.filteredCatalogsLocked())
+		a.state.catalogCursor = clampCursor(a.state.catalogCursor+delta, n)
+	case ui.TabComponents:
+		n := len(a.state.filteredComponentsLocked())
+		a.state.compCursor = clampCursor(a.state.compCursor+delta, n)
+	case ui.TabMaintenance:
+		a.state.maint.SelectedAction = clampCursor(a.state.maint.SelectedAction+delta, 4)
+	}
+	a.state.previewScroll = 0
+	a.state.mu.Unlock()
+	a.onCursorChanged(ctx)
+}
+
+func (a *App) selectListRow(ctx context.Context, rowOffset int) {
+	a.state.mu.Lock()
+	switch a.state.activeTab {
+	case ui.TabInstalled:
+		n := len(a.state.filteredInstalledLocked())
+		a.state.installedCursor = clampCursor(rowOffset, n)
+	case ui.TabCatalogs:
+		n := len(a.state.filteredCatalogsLocked())
+		a.state.catalogCursor = clampCursor(rowOffset, n)
+	case ui.TabComponents:
+		n := len(a.state.filteredComponentsLocked())
+		a.state.compCursor = clampCursor(rowOffset, n)
+	case ui.TabMaintenance:
+		a.state.maint.SelectedAction = clampCursor(rowOffset/3, 4)
+	}
+	a.state.mu.Unlock()
+	a.onCursorChanged(ctx)
+}
+
+func (a *App) onCursorChanged(ctx context.Context) {
+	a.state.mu.RLock()
+	tab := a.state.activeTab
+	switch tab {
+	case ui.TabCatalogs:
+		items := a.state.filteredCatalogsLocked()
+		cur := clampCursor(a.state.catalogCursor, len(items))
+		a.state.mu.RUnlock()
+		if len(items) > 0 {
+			a.loadCatalogPreviewAsync(ctx, items[cur].Meta.ID)
+		}
+		return
+	case ui.TabComponents:
+		items := a.state.filteredComponentsLocked()
+		cur := clampCursor(a.state.compCursor, len(items))
+		a.state.mu.RUnlock()
+		if len(items) > 0 {
+			a.loadComponentDetailAsync(ctx, items[cur].Kind, items[cur].ID)
+		}
+		return
+	default:
+		a.state.mu.RUnlock()
+	}
+}
+
+func (a *App) handleTabAction(ctx context.Context, action input.Action) {
+	a.state.mu.RLock()
+	tab := a.state.activeTab
+	a.state.mu.RUnlock()
+
+	switch tab {
+	case ui.TabInstalled:
+		a.handleInstalledAction(ctx, action)
+	case ui.TabCatalogs:
+		a.handleCatalogsAction(ctx, action)
+	case ui.TabComponents:
+		a.handleComponentsAction(ctx, action)
+	case ui.TabMaintenance:
+		a.handleMaintenanceAction(ctx, action)
+	}
+}
+
+func (a *App) handleInstalledAction(ctx context.Context, action input.Action) {
+	switch action {
+	case input.ActionToggleSelect:
+		a.state.mu.Lock()
+		items := a.state.filteredInstalledLocked()
+		if len(items) > 0 {
+			cur := clampCursor(a.state.installedCursor, len(items))
+			k := items[cur].Record.MetaFile
+			a.state.installedChecked[k] = !a.state.installedChecked[k]
+		}
+		a.state.mu.Unlock()
+	case input.ActionSelectAll:
+		a.state.mu.Lock()
+		items := a.state.filteredInstalledLocked()
+		allChecked := len(items) > 0
+		for _, it := range items {
+			if !it.Checked {
+				allChecked = false
+				break
+			}
+		}
+		for _, it := range items {
+			a.state.installedChecked[it.Record.MetaFile] = !allChecked
+		}
+		a.state.mu.Unlock()
+	case input.ActionToggleScope:
+		a.state.mu.Lock()
+		switch a.state.installedScope {
+		case "all":
+			a.state.installedScope = "local"
+		case "local":
+			a.state.installedScope = "global"
+		default:
+			a.state.installedScope = "all"
+		}
+		a.state.installedCursor = 0
+		a.state.mu.Unlock()
+	case input.ActionCycleSort:
+		a.state.mu.Lock()
+		if a.state.installedSort == "id" {
+			a.state.installedSort = "time"
+		} else {
+			a.state.installedSort = "id"
+		}
+		a.state.mu.Unlock()
+	case input.ActionToggleUpdatableOnly:
+		a.state.mu.Lock()
+		a.state.updatableOnly = !a.state.updatableOnly
+		a.state.installedCursor = 0
+		a.state.mu.Unlock()
+	case input.ActionRefresh:
+		a.loadInstalledAsync(ctx, true)
+	case input.ActionUpdate:
+		recs := a.collectSelectedInstalled()
+		if len(recs) == 0 {
+			a.setStatus("업데이트할 항목이 없습니다.")
+			return
+		}
+		lines := make([]string, 0, len(recs)+2)
+		lines = append(lines, fmt.Sprintf("다음 %d개 설치 항목을 최신 버전으로 업데이트합니다:", len(recs)), "")
+		for _, r := range recs {
+			lines = append(lines, fmt.Sprintf(" - [%s] %s (%s, %s)", r.RecType, r.RecID, r.Scope, r.Version))
+		}
+		a.state.mu.Lock()
+		a.state.pendingKind = pendingInstalledUpdate
+		a.state.pendingRecs = recs
+		a.state.confirmModal = ui.ConfirmModalState{Title: "업데이트 최종 확인", Lines: lines}
+		a.state.activeModal = ui.ModalConfirm
+		a.state.mu.Unlock()
+	case input.ActionDelete:
+		recs := a.collectSelectedInstalled()
+		if len(recs) == 0 {
+			a.setStatus("제거할 항목이 없습니다.")
+			return
+		}
+		lines := make([]string, 0, len(recs)+2)
+		lines = append(lines, fmt.Sprintf("다음 %d개 설치 항목과 연관 파일을 제거합니다:", len(recs)), "")
+		for _, r := range recs {
+			lines = append(lines, fmt.Sprintf(" - [%s] %s (%s, %s)", r.RecType, r.RecID, r.Scope, r.PrimaryPath))
+		}
+		a.state.mu.Lock()
+		a.state.pendingKind = pendingInstalledRemove
+		a.state.pendingRecs = recs
+		a.state.confirmModal = ui.ConfirmModalState{Title: "제거 최종 확인", Lines: lines}
+		a.state.activeModal = ui.ModalConfirm
+		a.state.mu.Unlock()
+	}
+}
+
+func (a *App) handleCatalogsAction(ctx context.Context, action input.Action) {
+	switch action {
+	case input.ActionToggleSelect:
+		a.state.mu.Lock()
+		items := a.state.filteredCatalogsLocked()
+		if len(items) > 0 {
+			cur := clampCursor(a.state.catalogCursor, len(items))
+			id := items[cur].Meta.ID
+			a.state.catalogChecked[id] = !a.state.catalogChecked[id]
+		}
+		a.state.mu.Unlock()
+	case input.ActionSelectAll:
+		a.state.mu.Lock()
+		items := a.state.filteredCatalogsLocked()
+		allChecked := len(items) > 0
+		for _, it := range items {
+			if !it.Checked {
+				allChecked = false
+				break
+			}
+		}
+		for _, it := range items {
+			a.state.catalogChecked[it.Meta.ID] = !allChecked
+		}
+		a.state.mu.Unlock()
+	case input.ActionRefresh:
+		a.loadCatalogsAsync(ctx)
+	case input.ActionConfirm, input.ActionInstall:
+		a.state.mu.RLock()
+		items := a.state.filteredCatalogsLocked()
+		idx := a.state.catalogIndex
+		selectedIDs := make([]string, 0)
+		for _, it := range items {
+			if it.Checked {
+				selectedIDs = append(selectedIDs, it.Meta.ID)
+			}
+		}
+		if len(selectedIDs) == 0 && len(items) > 0 {
+			cur := clampCursor(a.state.catalogCursor, len(items))
+			selectedIDs = append(selectedIDs, items[cur].Meta.ID)
+		}
+		a.state.mu.RUnlock()
+
+		if len(selectedIDs) == 0 || idx == nil {
+			a.setStatus("설치할 카탈로그를 선택해 주세요.")
+			return
+		}
+		plan := catalog.NewTransactionPlan()
+		for _, cid := range selectedIDs {
+			if err := catalog.Resolve(ctx, a.engine.Source(), idx, plan, cid); err != nil {
+				a.setStatus(fmt.Sprintf("카탈로그 해석 실패: %v", err))
+				return
+			}
+		}
+		a.state.mu.Lock()
+		a.state.pendingKind = pendingCatalogInstall
+		a.state.pendingPlan = plan
+		a.state.txModal.FocusRow = 0
+		a.state.activeModal = ui.ModalTxOptions
+		a.state.mu.Unlock()
+	}
+}
+
+func (a *App) handleComponentsAction(ctx context.Context, action input.Action) {
+	switch action {
+	case input.ActionCycleSubFilter:
+		order := []string{"all", "tool", "installer", "command", "ssh-key"}
+		a.state.mu.Lock()
+		next := "all"
+		for i, f := range order {
+			if f == a.state.compFilter {
+				next = order[(i+1)%len(order)]
+				break
+			}
+		}
+		a.state.compFilter = next
+		a.state.compCursor = 0
+		a.state.mu.Unlock()
+		a.onCursorChanged(ctx)
+	case input.ActionToggleSelect:
+		a.state.mu.Lock()
+		items := a.state.filteredComponentsLocked()
+		if len(items) > 0 {
+			cur := clampCursor(a.state.compCursor, len(items))
+			key := items[cur].Kind + ":" + items[cur].ID
+			a.state.compChecked[key] = !a.state.compChecked[key]
+		}
+		a.state.mu.Unlock()
+	case input.ActionRefresh:
+		a.loadComponentsAsync(ctx)
+	case input.ActionInstall, input.ActionConfirm:
+		a.state.mu.RLock()
+		items := a.state.filteredComponentsLocked()
+		selected := make([]ui.ComponentItem, 0)
+		for _, it := range items {
+			if it.Checked {
+				selected = append(selected, it)
+			}
+		}
+		if len(selected) == 0 && len(items) > 0 {
+			cur := clampCursor(a.state.compCursor, len(items))
+			selected = append(selected, items[cur])
+		}
+		a.state.mu.RUnlock()
+
+		if len(selected) == 0 {
+			return
+		}
+		plan := catalog.NewTransactionPlan()
+		for _, it := range selected {
+			switch it.Kind {
+			case "tool":
+				plan.AddItems("tool", it.ID)
+			case "installer":
+				plan.AddItems("installer", it.ID)
+			case "command":
+				plan.AddItems("command", it.ID)
+			case "ssh-key":
+				plan.AddItems("ssh_key", it.ID)
+			}
+		}
+		a.state.mu.Lock()
+		a.state.pendingKind = pendingComponentInstall
+		a.state.pendingPlan = plan
+		a.state.confirmModal = ui.ConfirmModalState{
+			Title: "컴포넌트 설치 최종 확인",
+			Lines: formatSummaryLines(plan, a.state.txModal),
+		}
+		a.state.activeModal = ui.ModalConfirm
+		a.state.mu.Unlock()
+	}
+}
+
+func (a *App) handleMaintenanceAction(ctx context.Context, action input.Action) {
+	switch action {
+	case input.ActionRefresh:
+		a.state.mu.Lock()
+		a.state.maint.SelectedAction = 0
+		a.state.mu.Unlock()
+		a.runMaintenanceRefreshAsync(ctx)
+	case input.ActionDryRun:
+		a.state.mu.Lock()
+		a.state.maint.SelectedAction = 1
+		a.state.mu.Unlock()
+		a.runMaintenanceRebuildDryRunAsync(ctx)
+	case input.ActionRebuild:
+		a.state.mu.Lock()
+		a.state.maint.SelectedAction = 2
+		a.state.pendingKind = pendingRebuildApply
+		a.state.confirmModal = ui.ConfirmModalState{
+			Title: "--rebuild 실행 확인",
+			Lines: []string{"설치된 도구의 completion 위치/버전 및 ~/bin -> ~/.local/bin 보정 체인을 실행합니다."},
+		}
+		a.state.activeModal = ui.ModalConfirm
+		a.state.mu.Unlock()
+	case input.ActionSelfUpdate:
+		a.state.mu.Lock()
+		a.state.maint.SelectedAction = 3
+		a.state.mu.Unlock()
+		a.runMaintenanceSelfCheckAsync(ctx)
+	case input.ActionConfirm:
+		a.state.mu.RLock()
+		sel := a.state.maint.SelectedAction
+		updatable := a.state.maint.SelfUpdatable
+		latest := a.state.maint.LatestVersion
+		a.state.mu.RUnlock()
+		switch sel {
+		case 0:
+			a.runMaintenanceRefreshAsync(ctx)
+		case 1:
+			a.runMaintenanceRebuildDryRunAsync(ctx)
+		case 2:
+			a.handleMaintenanceAction(ctx, input.ActionRebuild)
+		case 3:
+			if updatable && latest != "" {
+				a.state.mu.Lock()
+				a.state.pendingKind = pendingSelfUpdate
+				a.state.confirmModal = ui.ConfirmModalState{
+					Title: "sciectl 자가 업데이트 확인",
+					Lines: []string{fmt.Sprintf("sciectl을 %s -> %s 버전으로 업데이트합니다.", a.cfg.Version, latest)},
+				}
+				a.state.activeModal = ui.ModalConfirm
+				a.state.mu.Unlock()
+			} else {
+				a.runMaintenanceSelfCheckAsync(ctx)
+			}
+		}
+	}
+}
+
+func (a *App) executePendingSuspended(ctx context.Context) {
+	a.state.mu.Lock()
+	kind := a.state.pendingKind
+	plan := a.state.pendingPlan
+	recs := a.state.pendingRecs
+	modal := a.state.txModal
+	latest := a.state.maint.LatestVersion
+	a.state.activeModal = ui.ModalNone
+	a.state.pendingKind = pendingNone
+	a.state.mu.Unlock()
+
+	err := RunSuspended(a.screen, a.opts.Stdin, a.opts.Stdout, a.opts.WaitForEnter, func() error {
+		switch kind {
+		case pendingCatalogInstall, pendingComponentInstall:
+			if plan == nil {
+				return nil
+			}
+			only := make([]string, 0, 8)
+			for i, stepName := range tx.AllSteps {
+				if modal.StepEnabled[i] {
+					only = append(only, stepName)
+				}
+			}
+			execErr := a.engine.ExecutePipeline(ctx, plan, tx.PipelineOptions{
+				TargetScope:        modal.TargetScope,
+				TargetUser:         modal.TargetUser,
+				OnlySteps:          only,
+				IncludeDefaultOpts: modal.StepEnabled[3],
+				ForceOverwrite:     modal.ForceOverwrite,
+				AutoYes:            true,
+				DryRun:             modal.DryRun,
+			})
+			a.engine.Notices().Announce(a.opts.Stdout)
+			return execErr
+		case pendingInstalledUpdate:
+			updErr := a.engine.UpdateRecords(ctx, recs, modal.ForceOverwrite, true, modal.DryRun)
+			a.engine.Notices().Announce(a.opts.Stdout)
+			return updErr
+		case pendingInstalledRemove:
+			return a.engine.RemoveRecords(ctx, recs, modal.DryRun)
+		case pendingRebuildApply:
+			runner := rebuild.NewRunner(a.engine, a.opts.Stdout)
+			runner.RunAll(ctx, false)
+			a.engine.Notices().Announce(a.opts.Stdout)
+			return nil
+		case pendingSelfUpdate:
+			if a.selfUpdater == nil || latest == "" {
+				return nil
+			}
+			return a.selfUpdater.ApplyTag(ctx, latest)
+		default:
+			return nil
+		}
+	})
+
+	if err != nil {
+		a.setStatus(fmt.Sprintf("작업 오류: %v", err))
+	} else {
+		a.setStatus("트랜잭션 실행 완료 — 상태를 다시 조회합니다.")
+	}
+	a.loadInstalledAsync(ctx, false)
+	if strings.TrimSpace(a.cfg.SettingsFilePath()) != "" {
+		a.cfg.Settings.DefaultScope = modal.TargetScope
+		if saveErr := config.SaveSettings(a.cfg.SettingsFilePath(), a.cfg.Settings); saveErr != nil {
+			a.setStatus(fmt.Sprintf("설정 저장 경고: %v", saveErr))
+		}
+	}
+}
