@@ -47,6 +47,7 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 	if len(vm.InstalledItems) == 0 {
 		DrawText(screen, innerX+1, listTop+1, innerW-2, "표시할 설치 항목이 없습니다.", theme.Muted)
 	} else {
+		baseVerW := computeInstalledBaseVerWidth(vm.InstalledItems)
 		start := computeScrollWindow(vm.InstalledCursor, len(vm.InstalledItems), visibleRows)
 		for row := 0; row < visibleRows; row++ {
 			idx := start + row
@@ -55,28 +56,7 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 			}
 			item := vm.InstalledItems[idx]
 			y := listTop + row
-			mark := "[ ]"
-			if item.Checked {
-				mark = "[x]"
-			}
-			verBadge := item.Record.Version
-			switch item.Status {
-			case "updatable":
-				verBadge = fmt.Sprintf("%s -> %s", item.Record.Version, item.RemoteVer)
-			case "checking":
-				verBadge = item.Record.Version + " (확인중)"
-			case "unknown":
-				if item.FailReason != "" {
-					verBadge = fmt.Sprintf("%s (? %s)", item.Record.Version, item.FailReason)
-				}
-			}
-
-			recType := PadDisplay(item.Record.RecType, 7)
-			idW := innerW - 28
-			if idW < 12 {
-				idW = 12
-			}
-			line := fmt.Sprintf(" %s %s %s %s", mark, recType, PadDisplay(item.Record.RecID, idW), verBadge)
+			line := formatInstalledRowLine(item, innerW, baseVerW)
 
 			style := theme.RowNormal
 			if idx == vm.InstalledCursor {
@@ -92,6 +72,88 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 	}
 
 	renderInstalledPreview(screen, right, vm, theme)
+}
+
+func computeInstalledBaseVerWidth(items []InstalledItem) int {
+	baseW := 13
+	for _, it := range items {
+		if it.Record.RecType == "ssh-key" {
+			continue
+		}
+		if w := DisplayWidth(SanitizeText(it.Record.Version)); w > baseW {
+			baseW = w
+		}
+	}
+	if baseW > 16 {
+		baseW = 16
+	}
+	return baseW
+}
+
+func formatInstalledVersionBadge(item InstalledItem) string {
+	verBadge := SanitizeText(item.Record.Version)
+	switch item.Status {
+	case "updatable":
+		verBadge = fmt.Sprintf("%s -> %s", verBadge, SanitizeText(item.RemoteVer))
+	case "checking":
+		verBadge = verBadge + " (확인중)"
+	case "unknown":
+		if item.FailReason != "" {
+			verBadge = fmt.Sprintf("%s (? %s)", verBadge, SanitizeText(item.FailReason))
+		}
+	}
+	return verBadge
+}
+
+func formatInstalledRowLine(item InstalledItem, innerW, baseVerW int) string {
+	mark := "[ ]"
+	if item.Checked {
+		mark = "[x]"
+	}
+	recType := PadDisplay(item.Record.RecType, 7)
+	prefix := fmt.Sprintf(" %s %s ", mark, recType)
+	prefixW := DisplayWidth(prefix) // 13 cells
+
+	verBadge := formatInstalledVersionBadge(item)
+	if item.Record.RecType == "ssh-key" && item.Status != "updatable" {
+		verBadge = TruncateDisplay(verBadge, baseVerW, "…")
+	}
+	curVerW := DisplayWidth(verBadge)
+	needVerW := baseVerW
+	if curVerW > needVerW {
+		needVerW = curVerW
+	}
+
+	gap := 2
+	rightPad := 1
+	idW := innerW - prefixW - gap - needVerW - rightPad
+	if idW < 8 {
+		gap = 1
+		idW = innerW - prefixW - gap - needVerW - rightPad
+	}
+	if idW < 6 {
+		rightPad = 0
+		idW = innerW - prefixW - gap - needVerW
+	}
+	if idW < 4 {
+		// Extremely narrow pane fallback: preserve version as much as possible.
+		idW = 4
+		maxVerW := innerW - prefixW - gap - idW
+		if maxVerW < 0 {
+			maxVerW = 0
+		}
+		if curVerW > maxVerW {
+			verBadge = TruncateDisplay(verBadge, maxVerW, "…")
+			curVerW = DisplayWidth(verBadge)
+		}
+		needVerW = curVerW
+	}
+
+	verCell := verBadge
+	if curVerW < needVerW {
+		verCell += strings.Repeat(" ", needVerW-curVerW)
+	}
+	return prefix + PadDisplay(item.Record.RecID, idW) + strings.Repeat(" ", gap) + verCell
 }
 
 func renderInstalledPreview(screen tcell.Screen, right Box, vm *ViewModel, theme Theme) {

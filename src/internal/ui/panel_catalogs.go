@@ -41,6 +41,7 @@ func renderCatalogsPanel(screen tcell.Screen, layout Layout, vm *ViewModel, them
 	if len(vm.CatalogItems) == 0 {
 		DrawText(screen, innerX+1, listTop+1, innerW-2, "카탈로그 목록을 불러오는 중이거나 결과가 없습니다.", theme.Muted)
 	} else {
+		idW := computeCatalogIDWidth(innerW)
 		start := computeScrollWindow(vm.CatalogCursor, len(vm.CatalogItems), visibleRows)
 		for row := 0; row < visibleRows; row++ {
 			idx := start + row
@@ -53,7 +54,7 @@ func renderCatalogsPanel(screen tcell.Screen, layout Layout, vm *ViewModel, them
 			if item.Checked {
 				mark = "[x]"
 			}
-			line := fmt.Sprintf(" %s %-24s %s", mark, item.Meta.ID, item.Meta.Title)
+			line := fmt.Sprintf(" %s %s  %s", mark, PadDisplay(item.Meta.ID, idW), SanitizeText(item.Meta.Title))
 			style := theme.RowNormal
 			if idx == vm.CatalogCursor {
 				style = theme.RowSelected
@@ -66,6 +67,25 @@ func renderCatalogsPanel(screen tcell.Screen, layout Layout, vm *ViewModel, them
 	}
 
 	renderCatalogPreview(screen, right, vm, theme)
+}
+
+func computeCatalogIDWidth(innerW int) int {
+	// Reserve prefix (" [ ] " = 5) and gap ("  " = 2) plus comfortable title column.
+	idW := innerW * 36 / 100
+	if idW < 14 {
+		idW = 14
+	}
+	if idW > 20 {
+		idW = 20
+	}
+	maxForTitle := innerW - 5 - 2 - 12
+	if maxForTitle < 8 {
+		maxForTitle = 8
+	}
+	if idW > maxForTitle {
+		idW = maxForTitle
+	}
+	return idW
 }
 
 func renderCatalogPreview(screen tcell.Screen, right Box, vm *ViewModel, theme Theme) {
@@ -86,12 +106,15 @@ func renderCatalogPreview(screen tcell.Screen, right Box, vm *ViewModel, theme T
 		style tcell.Style
 	}
 	lines := make([]lineItem, 0, 32)
-	lines = append(lines, lineItem{fmt.Sprintf("적용 순서: %s", strings.Join(plan.Catalogs, " -> ")), theme.SectionTitle})
 	if vm.CatalogCursor >= 0 && vm.CatalogCursor < len(vm.CatalogItems) {
 		cur := vm.CatalogItems[vm.CatalogCursor].Meta
+		lines = append(lines, lineItem{fmt.Sprintf("카탈로그 : %s", cur.ID), theme.SectionTitle})
+		lines = append(lines, lineItem{fmt.Sprintf("적용 순서: %s", strings.Join(plan.Catalogs, " -> ")), theme.RowNormal})
 		if cur.Description != "" {
 			lines = append(lines, lineItem{cur.Description, theme.Muted})
 		}
+	} else {
+		lines = append(lines, lineItem{fmt.Sprintf("적용 순서: %s", strings.Join(plan.Catalogs, " -> ")), theme.SectionTitle})
 	}
 	lines = append(lines, lineItem{"", theme.Base})
 
