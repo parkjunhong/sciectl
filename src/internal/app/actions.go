@@ -434,6 +434,10 @@ func (a *App) updateLoadStage(phase string, st int, detail, logMsg string) {
 
 func (a *App) loadInstalledAsync(ctx context.Context, checkRemote bool) {
 	a.spawnAsync(ctx, "설치 항목 및 원격 버전 조회 중...", func(c context.Context) {
+		if checkRemote {
+			a.engine.Source().ResetRemoteCacheToken()
+			a.engine.ReleaseClient().ClearCache()
+		}
 		a.engine.SyncLegacyManifests(c)
 		recs := a.engine.Store().ListInstalled("all")
 		a.state.mu.Lock()
@@ -466,6 +470,75 @@ func (a *App) loadInstalledAsync(ctx context.Context, checkRemote bool) {
 		a.state.statusMessage = fmt.Sprintf("✅ 설치 항목 %d개 원격 버전 확인 완료 (업데이트 가능: %d개)", len(recs), updCnt)
 		a.state.mu.Unlock()
 	})
+}
+
+// syncInstalledState reloads local installed manifests and immediately re-verifies remote status
+// for changed/new records while pruning removed records and clearing completed selection marks.
+func (a *App) syncInstalledState(ctx context.Context, changedMetaFiles []string, clearChecked bool) {
+	if ctx.Err() != nil {
+		return
+	}
+	a.engine.SyncLegacyManifests(ctx)
+	recs := a.engine.Store().ListInstalled("all")
+
+	changedSet := make(map[string]bool, len(changedMetaFiles))
+	for _, mf := range changedMetaFiles {
+		if mf != "" {
+			changedSet[mf] = true
+		}
+	}
+	presentSet := make(map[string]bool, len(recs))
+	for _, r := range recs {
+		presentSet[r.MetaFile] = true
+	}
+
+	a.state.mu.Lock()
+	prevByMeta := make(map[string]manifest.InstalledRecord, len(a.state.allInstalled))
+	for _, oldRec := range a.state.allInstalled {
+		prevByMeta[oldRec.MetaFile] = oldRec
+	}
+
+	targetRecs := make([]manifest.InstalledRecord, 0, len(changedSet)+4)
+	for _, r := range recs {
+		oldRec, existed := prevByMeta[r.MetaFile]
+		_, hasStatus := a.state.updateStatuses[r.MetaFile]
+		if changedSet[r.MetaFile] || !existed || !hasStatus ||
+			oldRec.Version != r.Version ||
+			oldRec.BinSHA256 != r.BinSHA256 ||
+			oldRec.UpdatedAt != r.UpdatedAt ||
+			oldRec.KeyBody != r.KeyBody ||
+			oldRec.SourceType != r.SourceType {
+			targetRecs = append(targetRecs, r)
+		}
+	}
+
+	for mf := range a.state.updateStatuses {
+		if !presentSet[mf] {
+			delete(a.state.updateStatuses, mf)
+		}
+	}
+	for mf := range a.state.installedChecked {
+		if !presentSet[mf] || (clearChecked && changedSet[mf]) {
+			delete(a.state.installedChecked, mf)
+		}
+	}
+	a.state.allInstalled = recs
+	a.state.mu.Unlock()
+	a.notifyRedraw()
+
+	if len(targetRecs) == 0 || ctx.Err() != nil {
+		return
+	}
+
+	_, refreshed := a.engine.CheckRecordsUpdateStatus(ctx, targetRecs, nil)
+	a.state.mu.Lock()
+	for mf, res := range refreshed {
+		if presentSet[mf] {
+			a.state.updateStatuses[mf] = res
+		}
+	}
+	a.state.mu.Unlock()
+	a.notifyRedraw()
 }
 
 func (a *App) loadCatalogsAsync(ctx context.Context) {
@@ -754,6 +827,9 @@ func (a *App) executePendingInModal(ctx context.Context) {
 				if err := execEng.UpdateRecords(execCtx, []manifest.InstalledRecord{rec}, modal.ForceOverwrite, true, modal.DryRun); err != nil && runErr == nil {
 					runErr = err
 				}
+				if !modal.DryRun {
+					a.syncInstalledState(execCtx, []string{rec.MetaFile}, true)
+				}
 				a.setProgressStep(i+1, len(recs), fmt.Sprintf("[%d/%d] %s 처리 완료", i+1, len(recs), rec.RecID))
 			}
 		case pendingInstalledRemove:
@@ -765,6 +841,9 @@ func (a *App) executePendingInModal(ctx context.Context) {
 				a.setProgressStep(i, len(recs), fmt.Sprintf("[%d/%d] %s 제거 중...", i+1, len(recs), rec.RecID))
 				if err := execEng.RemoveRecords(execCtx, []manifest.InstalledRecord{rec}, modal.DryRun); err != nil && runErr == nil {
 					runErr = err
+				}
+				if !modal.DryRun {
+					a.syncInstalledState(execCtx, []string{rec.MetaFile}, true)
 				}
 				a.setProgressStep(i+1, len(recs), fmt.Sprintf("[%d/%d] %s 처리 완료", i+1, len(recs), rec.RecID))
 			}
@@ -781,6 +860,10 @@ func (a *App) executePendingInModal(ctx context.Context) {
 
 		notices.Announce(logW)
 		logW.Flush()
+
+		if !modal.DryRun && execCtx.Err() == nil {
+			a.syncInstalledState(execCtx, nil, false)
+		}
 
 		finTS := time.Now()
 		a.state.mu.Lock()
@@ -805,9 +888,8 @@ func (a *App) executePendingInModal(ctx context.Context) {
 		a.state.mu.Unlock()
 		a.notifyRedraw()
 
-		// Persist scope preference & refresh installed state in background
+		// Persist scope preference
 		a.saveSettingsScope(modal.TargetScope)
-		a.loadInstalledAsync(ctx, false)
 	}()
 }
 

@@ -129,6 +129,13 @@ func (s *Source) ResetLocalCache() {
 	s.mu.Unlock()
 }
 
+// ResetRemoteCacheToken clears the cached remote cache-busting token so the next refresh fetches fresh HEAD.
+func (s *Source) ResetRemoteCacheToken() {
+	s.mu.Lock()
+	s.cacheToken = ""
+	s.mu.Unlock()
+}
+
 // ResolveRemoteCacheToken retrieves the latest main commit SHA (12 chars) via git ls-remote
 // or falls back to a Unix timestamp for cache busting.
 func (s *Source) ResolveRemoteCacheToken(ctx context.Context) string {
@@ -256,7 +263,9 @@ func (s *Source) FetchBytesWithOptions(ctx context.Context, relOrURL string, opt
 
 	fetchURL := targetURL
 	if opts.NoCache {
+		s.mu.RLock()
 		tok := s.cacheToken
+		s.mu.RUnlock()
 		if tok == "" {
 			tok = fmt.Sprintf("%d", time.Now().Unix())
 		}

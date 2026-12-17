@@ -182,3 +182,141 @@ func TestBuildSimpleUnifiedDiff(t *testing.T) {
 		t.Fatalf("unexpected diff output:\n%s", joined)
 	}
 }
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for: %s", desc)
+}
+
+func TestAppRealtimeUpdateClearsUpdatableStatus(t *testing.T) {
+	application, sim, cleanup := setupTestApp(t)
+	defer cleanup()
+
+	// Prepare net/nicctl v2026.12.17.7 in repo and install older v2026.12.17.6 locally.
+	nicDir := filepath.Join(application.cfg.RepoDir, "net/nicctl")
+	if err := os.MkdirAll(nicDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newScript := "#!/usr/bin/env bash\nreadonly SCRIPT_FILE_VERSION=\"2026.12.17.7\"\necho ok\n"
+	if err := os.WriteFile(filepath.Join(nicDir, "nicctl"), []byte(newScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	localBinDir := application.cfg.LocalBinDir()
+	if err := os.MkdirAll(localBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldScript := "#!/usr/bin/env bash\nreadonly SCRIPT_FILE_VERSION=\"2026.12.17.6\"\necho old\n"
+	localBin := filepath.Join(localBinDir, "nicctl")
+	if err := os.WriteFile(localBin, []byte(oldScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.engine.Store().SaveTool(context.Background(), manifest.ToolMeta{
+		ToolID:      "net/nicctl",
+		CmdName:     "nicctl",
+		TargetScope: "local",
+		SourceType:  "script",
+		Version:     "2026.12.17.6",
+		BinSHA256:   manifest.SHA256Bytes([]byte(oldScript)),
+		BinPath:     localBin,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	metaFile := filepath.Join(application.engine.Store().ToolsDir("local"), "nicctl.meta")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- application.Run(ctx)
+	}()
+
+	// Wait for initial load to detect net/nicctl as updatable (2026.12.17.6 -> 2026.12.17.7).
+	waitUntil(t, 2*time.Second, "initial updatable status", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		st, ok := application.state.updateStatuses[metaFile]
+		return !application.state.loadingProgress.Active && ok && st.Status == "updatable" && st.RemoteVer == "2026.12.17.7"
+	})
+
+	// Select nicctl with Space, press 'u' -> Enter to run in-tool update.
+	sim.InjectKey(tcell.KeyRune, ' ', tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+	sim.InjectKey(tcell.KeyRune, 'u', tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+
+	// Wait for ModalProgress to finish; status MUST ALREADY be up-to-date without restarting!
+	waitUntil(t, 2*time.Second, "modal progress finished", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalProgress && !application.state.progressModal.Active
+	})
+
+	application.state.mu.RLock()
+	st := application.state.updateStatuses[metaFile]
+	checked := application.state.installedChecked[metaFile]
+	var curVer string
+	for _, rec := range application.state.allInstalled {
+		if rec.MetaFile == metaFile {
+			curVer = rec.Version
+		}
+	}
+	application.state.mu.RUnlock()
+
+	if curVer != "2026.12.17.7" {
+		t.Fatalf("expected live installed version 2026.12.17.7, got %q", curVer)
+	}
+	if st.Status != "up-to-date" {
+		t.Fatalf("expected live updateStatus up-to-date immediately after update, got %+v", st)
+	}
+	if checked {
+		t.Fatalf("expected completed updated item to be unchecked automatically")
+	}
+
+	// Close progress modal and toggle [U] (updatable only) -> list must be empty immediately.
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+	sim.InjectKey(tcell.KeyRune, 'U', tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+
+	application.state.mu.RLock()
+	updItems := application.state.filteredInstalledLocked()
+	application.state.mu.RUnlock()
+	if len(updItems) != 0 {
+		t.Fatalf("expected 0 updatable items after live update, got %d (%+v)", len(updItems), updItems)
+	}
+
+	// Turn off [U], delete nicctl ([d] -> Enter), and verify immediate removal from state & statuses.
+	sim.InjectKey(tcell.KeyRune, 'U', tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+	sim.InjectKey(tcell.KeyRune, 'd', tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+
+	waitUntil(t, 2*time.Second, "remove modal finished", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalProgress && !application.state.progressModal.Active
+	})
+
+	application.state.mu.RLock()
+	remaining := len(application.state.allInstalled)
+	_, stillInStatus := application.state.updateStatuses[metaFile]
+	application.state.mu.RUnlock()
+	if remaining != 0 || stillInStatus {
+		t.Fatalf("expected removed item pruned immediately, remaining=%d stillInStatus=%v", remaining, stillInStatus)
+	}
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("App.Run returned error: %v", err)
+	}
+}

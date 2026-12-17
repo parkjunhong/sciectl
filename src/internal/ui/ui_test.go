@@ -213,3 +213,143 @@ func TestRenderAllTabsModalsLoadingAndSplitRatio(t *testing.T) {
 		}
 	}
 }
+
+func findCellSubstringCol(sim tcell.SimulationScreen, row, maxX int, substr string) int {
+	target := []rune(substr)
+	if len(target) == 0 {
+		return -1
+	}
+	for col := 0; col < maxX; col++ {
+		matched := true
+		cur := col
+		for _, want := range target {
+			if cur >= maxX {
+				matched = false
+				break
+			}
+			mainc, _, _, _ := sim.GetContent(cur, row)
+			if mainc != want {
+				matched = false
+				break
+			}
+			cur += DisplayWidth(string(want))
+		}
+		if matched {
+			return col
+		}
+	}
+	return -1
+}
+
+func readRowSlice(sim tcell.SimulationScreen, row, startCol, width int) string {
+	var b strings.Builder
+	for col := startCol; col < startCol+width; col++ {
+		mainc, _, _, _ := sim.GetContent(col, row)
+		if mainc == 0 {
+			continue
+		}
+		b.WriteRune(mainc)
+	}
+	return b.String()
+}
+
+func TestInstalledVersionNeverTruncatedAndCatalogsIDAligned(t *testing.T) {
+	sim := tcell.NewSimulationScreen("UTF-8")
+	if err := sim.Init(); err != nil {
+		t.Fatalf("sim.Init failed: %v", err)
+	}
+	defer sim.Fini()
+
+	theme := DefaultTheme()
+	sim.SetSize(111, 48)
+
+	vm := &ViewModel{
+		Version:        "v1.0.0",
+		Hostname:       "ubuntu24044",
+		Now:            time.Now(),
+		SplitRatio:     0.52,
+		SourceMode:     config.SourceRemote,
+		SourceLabel:    "parkjunhong/shellscripts",
+		ScopeLabel:     "local (~/.local/bin)",
+		ActiveTab:      TabInstalled,
+		InstalledScope: "all",
+		InstalledSort:  "id",
+		InstalledTotal: 3,
+		InstalledItems: []InstalledItem{
+			{
+				Record: manifest.InstalledRecord{
+					RecType: "tool",
+					RecID:   "docker/install-docker-dev-config",
+					Name:    "install-docker-dev-config",
+					Scope:   "local",
+					Version: "2026.12.01.1",
+				},
+				Status: "up-to-date",
+			},
+			{
+				Record: manifest.InstalledRecord{
+					RecType: "tool",
+					RecID:   "env/sciectl",
+					Name:    "sciectl",
+					Scope:   "local",
+					Version: "2026.12.17.3",
+				},
+				Status:    "updatable",
+				RemoteVer: "v1.0.0",
+			},
+			{
+				Record: manifest.InstalledRecord{
+					RecType: "tool",
+					RecID:   "net/nicctl",
+					Name:    "nicctl",
+					Scope:   "local",
+					Version: "2026.12.17.6",
+				},
+				Status:    "updatable",
+				RemoteVer: "2026.12.17.7",
+			},
+		},
+		CatalogCount: 2,
+		CatalogItems: []CatalogItem{
+			{Meta: &catalog.Meta{ID: "setup-env", Title: "환경구성 도구 제공"}},
+			{Meta: &catalog.Meta{ID: "install-lets-encrypt-certificate", Title: "Let's Encrypt 인증서 설치 지원"}},
+		},
+	}
+
+	layout := Render(sim, vm, theme)
+	listTop := layout.LeftPane.Y + 2
+	row0 := readRowSlice(sim, listTop, layout.LeftPane.X, layout.LeftPane.W)
+	row1 := readRowSlice(sim, listTop+1, layout.LeftPane.X, layout.LeftPane.W)
+	row2 := readRowSlice(sim, listTop+2, layout.LeftPane.X, layout.LeftPane.W)
+
+	if !strings.Contains(row0, "2026.12.01.1") {
+		t.Fatalf("expected full version 2026.12.01.1 on row 0, got %q", row0)
+	}
+	if !strings.Contains(row1, "2026.12.17.3 -> v1.0.0") {
+		t.Fatalf("expected full updatable version '2026.12.17.3 -> v1.0.0' on row 1, got %q", row1)
+	}
+	if !strings.Contains(row2, "2026.12.17.6 -> 2026.12.17.7") {
+		t.Fatalf("expected full updatable version '2026.12.17.6 -> 2026.12.17.7' on row 2, got %q", row2)
+	}
+
+	// Switch to Catalogs tab and verify long catalog ID is ellipsized and titles start on identical column
+	vm.ActiveTab = TabCatalogs
+	layout = Render(sim, vm, theme)
+	listTop = layout.LeftPane.Y + 2
+
+	colTitle0 := findCellSubstringCol(sim, listTop, layout.LeftPane.W, "환경구성")
+	colTitle1 := findCellSubstringCol(sim, listTop+1, layout.LeftPane.W, "Let's")
+	if colTitle0 < 0 || colTitle1 < 0 {
+		t.Fatalf("catalog titles not found: row0=%q row1=%q", readRowSlice(sim, listTop, layout.LeftPane.X, layout.LeftPane.W), readRowSlice(sim, listTop+1, layout.LeftPane.X, layout.LeftPane.W))
+	}
+	if colTitle0 != colTitle1 {
+		t.Fatalf("expected aligned catalog title columns, got setup-env=%d long-id=%d", colTitle0, colTitle1)
+	}
+	catRow1 := readRowSlice(sim, listTop+1, layout.LeftPane.X, layout.LeftPane.W)
+	if strings.Contains(catRow1, "install-lets-encrypt-certificate") {
+		t.Fatalf("expected long catalog ID to be truncated with ellipsis, got %q", catRow1)
+	}
+	if !strings.Contains(catRow1, "…") {
+		t.Fatalf("expected ellipsis for truncated long catalog ID, got %q", catRow1)
+	}
+}
