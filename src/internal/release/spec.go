@@ -68,6 +68,14 @@ func NewClient(src *registry.Source) *Client {
 	}
 }
 
+// ClearCache invalidates cached release specifications and resolved latest tags.
+func (c *Client) ClearCache() {
+	c.mu.Lock()
+	c.specCache = make(map[string]*Spec)
+	c.tagCache = make(map[string]tagCacheEntry)
+	c.mu.Unlock()
+}
+
 // ParseSpec parses a <tool>.release KEY=VALUE manifest string.
 func ParseSpec(text, defaultToolName, toolID, githubWebBaseURL string) *Spec {
 	kv := make(map[string]string)
