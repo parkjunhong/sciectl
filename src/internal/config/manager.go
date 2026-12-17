@@ -106,5 +106,12 @@ func normalizeSettings(s Settings) Settings {
 	if s.DownloadStreams < 1 || s.DownloadStreams > 8 {
 		s.DownloadStreams = DefaultDownloadStreams
 	}
+	if s.SplitRatio <= 0 {
+		s.SplitRatio = DefaultSplitRatio
+	} else if s.SplitRatio < MinSplitRatio {
+		s.SplitRatio = MinSplitRatio
+	} else if s.SplitRatio > MaxSplitRatio {
+		s.SplitRatio = MaxSplitRatio
+	}
 	return s
 }

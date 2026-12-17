@@ -11,8 +11,9 @@ func renderMaintenancePanel(screen tcell.Screen, layout Layout, vm *ViewModel, t
 	left := layout.LeftPane
 	right := layout.RightPane
 
-	DrawBox(screen, left.X, left.Y, left.W, left.H, "Maintenance Operations", theme.BorderActive, theme.SectionTitle)
-	DrawBox(screen, right.X, right.Y, right.W, right.H, "결과 및 Unified Diff 뷰어", theme.Border, theme.SectionTitle)
+	leftBorder, rightBorder := paneBorders(vm, theme)
+	DrawBox(screen, left.X, left.Y, left.W, left.H, "Maintenance Operations", leftBorder, theme.SectionTitle)
+	DrawBox(screen, right.X, right.Y, right.W, right.H, "결과 및 Unified Diff 뷰어", rightBorder, theme.SectionTitle)
 
 	innerX := left.X + 1
 	innerW := left.W - 2

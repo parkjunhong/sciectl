@@ -14,8 +14,9 @@ func renderComponentsPanel(screen tcell.Screen, layout Layout, vm *ViewModel, th
 	if sub == "" {
 		sub = "all"
 	}
-	DrawBox(screen, left.X, left.Y, left.W, left.H, fmt.Sprintf("Components [type:%s | %d]", sub, len(vm.ComponentItems)), theme.BorderActive, theme.SectionTitle)
-	DrawBox(screen, right.X, right.Y, right.W, right.H, "컴포넌트 상세 (README / Release)", theme.Border, theme.SectionTitle)
+	leftBorder, rightBorder := paneBorders(vm, theme)
+	DrawBox(screen, left.X, left.Y, left.W, left.H, fmt.Sprintf("Components [type:%s | %d]", sub, len(vm.ComponentItems)), leftBorder, theme.SectionTitle)
+	DrawBox(screen, right.X, right.Y, right.W, right.H, "컴포넌트 상세 (README / Release)", rightBorder, theme.SectionTitle)
 
 	innerX := left.X + 1
 	innerW := left.W - 2

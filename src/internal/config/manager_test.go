@@ -24,6 +24,7 @@ func TestLoadAndSaveSettings(t *testing.T) {
 		DefaultOrderBy:  "time/desc",
 		AutoUpdate:      false,
 		DownloadStreams: 6,
+		SplitRatio:      0.60,
 		LastRepoDir:     "/tmp/shellscripts",
 	}
 	if err := SaveSettings(path, want); err != nil {

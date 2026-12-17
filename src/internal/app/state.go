@@ -1,10 +1,12 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/parkjunhong/sciectl/src/internal/catalog"
 	"github.com/parkjunhong/sciectl/src/internal/config"
@@ -30,12 +32,19 @@ const (
 type State struct {
 	mu sync.RWMutex
 
-	activeTab     ui.TabID
-	statusMessage string
-	loadingCount  int
-	searchActive  bool
-	searchQuery   string
-	previewScroll int
+	activeTab       ui.TabID
+	now             time.Time
+	spinnerFrame    int
+	splitRatio      float64
+	draggingSplit   bool
+	statusMessage   string
+	statusIsError   bool
+	busyMessage     string
+	loadingCount    int
+	loadingProgress ui.LoadingProgressState
+	searchActive    bool
+	searchQuery     string
+	previewScroll   int
 
 	// Tab 1: Installed
 	allInstalled     []manifest.InstalledRecord
@@ -63,13 +72,15 @@ type State struct {
 	// Tab 4: Maintenance
 	maint ui.MaintenanceState
 
-	// Modals & Pending Action
-	activeModal  ui.ModalKind
-	txModal      ui.TxModalState
-	confirmModal ui.ConfirmModalState
-	pendingKind  pendingExecKind
-	pendingPlan  *catalog.TransactionPlan
-	pendingRecs  []manifest.InstalledRecord
+	// Modals & Pending / Active Execution
+	activeModal      ui.ModalKind
+	txModal          ui.TxModalState
+	confirmModal     ui.ConfirmModalState
+	progressModal    ui.ProgressModalState
+	activeExecCancel context.CancelFunc
+	pendingKind      pendingExecKind
+	pendingPlan      *catalog.TransactionPlan
+	pendingRecs      []manifest.InstalledRecord
 }
 
 func newState(cfg *config.RuntimeConfig, initialTab ui.TabID) *State {
@@ -77,8 +88,14 @@ func newState(cfg *config.RuntimeConfig, initialTab ui.TabID) *State {
 	if scope != "local" && scope != "global" {
 		scope = "local"
 	}
-	s := &State{
+	splitRatio := cfg.Settings.SplitRatio
+	if splitRatio < config.MinSplitRatio || splitRatio > config.MaxSplitRatio {
+		splitRatio = config.DefaultSplitRatio
+	}
+	return &State{
 		activeTab:        initialTab,
+		now:              time.Now(),
+		splitRatio:       splitRatio,
 		installedChecked: make(map[string]bool),
 		updateStatuses:   make(map[string]tx.UpdateCheckResult),
 		installedScope:   "all",
@@ -97,7 +114,6 @@ func newState(cfg *config.RuntimeConfig, initialTab ui.TabID) *State {
 			TargetUser:  tx.DefaultUser(),
 		},
 	}
-	return s
 }
 
 func (s *State) filteredInstalledLocked() []ui.InstalledItem {
@@ -297,14 +313,39 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 		catCount = len(s.catalogIndex.Order)
 	}
 
+	// Copy slices for race-free rendering
+	lp := s.loadingProgress
+	if len(s.loadingProgress.Stages) > 0 {
+		lp.Stages = append([]ui.LoadStageItem(nil), s.loadingProgress.Stages...)
+	}
+	if len(s.loadingProgress.Logs) > 0 {
+		lp.Logs = append([]string(nil), s.loadingProgress.Logs...)
+	}
+
+	pm := s.progressModal
+	if len(s.progressModal.Logs) > 0 {
+		pm.Logs = append([]string(nil), s.progressModal.Logs...)
+	}
+
+	busy := s.loadingCount > 0 || s.loadingProgress.Active || s.progressModal.Active
+
 	return &ui.ViewModel{
 		Version:         cfg.Version,
+		Hostname:        cfg.Hostname,
+		Now:             s.now,
+		SpinnerFrame:    s.spinnerFrame,
+		SplitRatio:      s.splitRatio,
+		DraggingSplit:   s.draggingSplit,
 		SourceMode:      cfg.SourceMode,
 		SourceLabel:     sourceLabel,
 		ScopeLabel:      scopeLabel,
 		ActiveTab:       s.activeTab,
 		StatusMessage:   s.statusMessage,
+		StatusIsError:   s.statusIsError,
+		Busy:            busy,
+		BusyMessage:     s.busyMessage,
 		Loading:         s.loadingCount > 0,
+		LoadingProgress: lp,
 		SearchActive:    s.searchActive,
 		SearchQuery:     s.searchQuery,
 		PreviewScroll:   s.previewScroll,
@@ -325,6 +366,7 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 		ActiveModal:     s.activeModal,
 		TxModal:         s.txModal,
 		ConfirmModal:    s.confirmModal,
+		ProgressModal:   pm,
 	}
 }
 
