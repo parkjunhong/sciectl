@@ -93,11 +93,28 @@ func TestInstallAndRemoveScriptToolEndToEnd(t *testing.T) {
 		t.Fatalf("expected up-to-date, got ok=%v status=%+v", ok, statusMap)
 	}
 
-	// Bump remote version and re-check -> updatable.
+	// Bump remote version and re-check via streaming API -> onStart and onEvent invoked with updatable result.
 	mustWrite(filepath.Join(repo, "utils/demo-cli/demo-cli"), "#!/usr/bin/env bash\nreadonly SCRIPT_FILE_VERSION=\"2026.12.17.2\"\necho hello2\n")
-	ok, statusMap = eng.CheckRecordsUpdateStatus(ctx, recs, nil)
+	startedIDs := make([]string, 0, len(recs))
+	events := make([]CheckRecordEvent, 0, len(recs))
+	ok, statusMap = eng.CheckRecordsUpdateStatusStream(
+		ctx,
+		recs,
+		func(rec manifest.InstalledRecord) {
+			startedIDs = append(startedIDs, rec.RecID)
+		},
+		func(ev CheckRecordEvent) {
+			events = append(events, ev)
+		},
+	)
 	if !ok || statusMap[recs[0].MetaFile].Status != "updatable" {
 		t.Fatalf("expected updatable after version bump, got %+v", statusMap)
+	}
+	if len(startedIDs) != 1 || startedIDs[0] != "utils/demo-cli" {
+		t.Fatalf("expected onStart for utils/demo-cli, got %+v", startedIDs)
+	}
+	if len(events) != 1 || events[0].Completed != 1 || events[0].Total != 1 || events[0].Result.Status != "updatable" || events[0].Result.RemoteVer != "2026.12.17.2" {
+		t.Fatalf("unexpected streamed check events: %+v", events)
 	}
 
 	// Remove tool and verify cleanup.

@@ -320,3 +320,59 @@ func TestAppRealtimeUpdateClearsUpdatableStatus(t *testing.T) {
 		t.Fatalf("App.Run returned error: %v", err)
 	}
 }
+
+func TestAppManualRefreshPopulatesVersionCheckProgressAndLogs(t *testing.T) {
+	application, sim, cleanup := setupTestApp(t)
+	defer cleanup()
+
+	localBinDir := application.cfg.LocalBinDir()
+	if err := os.MkdirAll(localBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptBody := "#!/usr/bin/env bash\nreadonly SCRIPT_FILE_VERSION=\"2026.12.17.1\"\n"
+	localBin := filepath.Join(localBinDir, "demo-cli")
+	if err := os.WriteFile(localBin, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.engine.Store().SaveTool(context.Background(), manifest.ToolMeta{
+		ToolID:      "utils/demo-cli",
+		CmdName:     "demo-cli",
+		TargetScope: "local",
+		SourceType:  "script",
+		Version:     "2026.12.17.1",
+		BinSHA256:   manifest.SHA256Bytes([]byte(scriptBody)),
+		BinPath:     localBin,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- application.Run(ctx)
+	}()
+
+	waitUntil(t, 2*time.Second, "initial streaming version check done", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return !application.state.loadingProgress.Active && !application.state.versionCheck.Active && application.state.versionCheck.Completed == 1
+	})
+
+	// Trigger manual refresh [r] and verify streaming logs & counters refresh cleanly.
+	sim.InjectKey(tcell.KeyRune, 'r', tcell.ModNone)
+	waitUntil(t, 2*time.Second, "manual refresh version check done", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return !application.state.versionCheck.Active &&
+			application.state.versionCheck.Completed == 1 &&
+			application.state.versionCheck.UpdatableCnt == 1 &&
+			len(application.state.versionCheck.Logs) == 1 &&
+			strings.Contains(application.state.statusMessage, "원격 최신 버전 확인 완료")
+	})
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("App.Run returned error: %v", err)
+	}
+}

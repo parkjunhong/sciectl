@@ -42,6 +42,7 @@ type State struct {
 	busyMessage     string
 	loadingCount    int
 	loadingProgress ui.LoadingProgressState
+	versionCheck    ui.VersionCheckProgressState
 	searchActive    bool
 	searchQuery     string
 	previewScroll   int
@@ -327,7 +328,12 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 		pm.Logs = append([]string(nil), s.progressModal.Logs...)
 	}
 
-	busy := s.loadingCount > 0 || s.loadingProgress.Active || s.progressModal.Active
+	vc := s.versionCheck
+	if len(s.versionCheck.Logs) > 0 {
+		vc.Logs = append([]ui.VersionCheckLogLine(nil), s.versionCheck.Logs...)
+	}
+
+	busy := s.loadingCount > 0 || s.loadingProgress.Active || s.progressModal.Active || s.versionCheck.Active
 
 	return &ui.ViewModel{
 		Version:         cfg.Version,
@@ -346,6 +352,7 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 		BusyMessage:     s.busyMessage,
 		Loading:         s.loadingCount > 0,
 		LoadingProgress: lp,
+		VersionCheck:    vc,
 		SearchActive:    s.searchActive,
 		SearchQuery:     s.searchQuery,
 		PreviewScroll:   s.previewScroll,
