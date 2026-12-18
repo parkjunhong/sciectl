@@ -267,7 +267,7 @@ func (a *App) spawnAsync(ctx context.Context, busyMsg string, fn func(context.Co
 			if a.state.loadingCount > 0 {
 				a.state.loadingCount--
 			}
-			if a.state.loadingCount == 0 && !a.state.loadingProgress.Active && !a.state.progressModal.Active {
+			if a.state.loadingCount == 0 && !a.state.loadingProgress.Active && !a.state.progressModal.Active && !a.state.versionCheck.Active {
 				a.state.busyMessage = ""
 			}
 			a.state.mu.Unlock()
@@ -312,7 +312,9 @@ func (a *App) runInitialLoadAsync(ctx context.Context) {
 		recs := a.engine.Store().ListInstalled("all")
 		a.state.mu.Lock()
 		a.state.allInstalled = recs
-		a.state.checkingVersions = len(recs) > 0
+		if len(recs) > 0 {
+			a.beginVersionCheckLocked(recs)
+		}
 		a.state.mu.Unlock()
 		a.updateLoadStage("manifest", 2, fmt.Sprintf("%d개", len(recs)), fmt.Sprintf("✓ 로컬 매니페스트 동기화 완료 (%d개 항목)", len(recs)))
 
@@ -361,31 +363,7 @@ func (a *App) runInitialLoadAsync(ctx context.Context) {
 				return
 			}
 			a.updateLoadStage("versions", 1, fmt.Sprintf("0/%d", len(recs)), fmt.Sprintf("원격 최신 버전 병렬 확인 중... (0/%d)", len(recs)))
-			_, statusMap := a.engine.CheckRecordsUpdateStatus(c, recs, func(done, total int) {
-				a.state.mu.Lock()
-				a.state.loadingProgress.Completed = done
-				a.state.loadingProgress.Total = total
-				a.state.loadingProgress.CurrentLabel = fmt.Sprintf("원격 최신 버전 확인 중... (%d/%d)", done, total)
-				a.state.busyMessage = fmt.Sprintf("원격 최신 버전 확인 중... (%d/%d)", done, total)
-				for i := range a.state.loadingProgress.Stages {
-					if a.state.loadingProgress.Stages[i].Phase == "versions" {
-						a.state.loadingProgress.Stages[i].Detail = fmt.Sprintf("%d/%d", done, total)
-					}
-				}
-				a.state.mu.Unlock()
-				a.notifyRedraw()
-			})
-
-			updCount := 0
-			for _, res := range statusMap {
-				if res.Status == "updatable" {
-					updCount++
-				}
-			}
-			a.state.mu.Lock()
-			a.state.updateStatuses = statusMap
-			a.state.checkingVersions = false
-			a.state.mu.Unlock()
+			updCount, _, _, _ := a.runVersionCheckStreaming(c, recs, true, false)
 			a.updateLoadStage("versions", 2, fmt.Sprintf("%d개 (업데이트 가능 %d)", len(recs), updCount), fmt.Sprintf("✓ 원격 버전 확인 완료 (총 %d개, 업데이트 가능 %d개)", len(recs), updCount))
 		}()
 
@@ -442,8 +420,8 @@ func (a *App) loadInstalledAsync(ctx context.Context, checkRemote bool) {
 		recs := a.engine.Store().ListInstalled("all")
 		a.state.mu.Lock()
 		a.state.allInstalled = recs
-		if checkRemote {
-			a.state.checkingVersions = true
+		if checkRemote && len(recs) > 0 {
+			a.beginVersionCheckLocked(recs)
 		}
 		a.state.mu.Unlock()
 		a.notifyRedraw()
@@ -451,25 +429,155 @@ func (a *App) loadInstalledAsync(ctx context.Context, checkRemote bool) {
 		if !checkRemote || len(recs) == 0 {
 			return
 		}
-		_, statusMap := a.engine.CheckRecordsUpdateStatus(c, recs, func(done, total int) {
-			a.state.mu.Lock()
-			a.state.busyMessage = fmt.Sprintf("원격 최신 버전 확인 중... (%d/%d)", done, total)
-			a.state.mu.Unlock()
-			a.notifyRedraw()
-		})
-		updCnt := 0
-		for _, res := range statusMap {
-			if res.Status == "updatable" {
-				updCnt++
-			}
-		}
+		updCnt, upToDateCnt, unknownCnt, elapsed := a.runVersionCheckStreaming(c, recs, false, false)
 		a.state.mu.Lock()
-		a.state.updateStatuses = statusMap
-		a.state.checkingVersions = false
 		a.state.statusIsError = false
-		a.state.statusMessage = fmt.Sprintf("✅ 설치 항목 %d개 원격 버전 확인 완료 (업데이트 가능: %d개)", len(recs), updCnt)
+		if unknownCnt > 0 {
+			a.state.statusMessage = fmt.Sprintf("✅ 원격 최신 버전 확인 완료: %d개 (⬆ 업데이트 %d · ✓ 최신 %d · ? 실패 %d · %.1fs)", len(recs), updCnt, upToDateCnt, unknownCnt, elapsed.Seconds())
+		} else {
+			a.state.statusMessage = fmt.Sprintf("✅ 원격 최신 버전 확인 완료: %d개 (⬆ 업데이트 가능 %d개 · ✓ 최신 %d개 · %.1fs)", len(recs), updCnt, upToDateCnt, elapsed.Seconds())
+		}
 		a.state.mu.Unlock()
 	})
+}
+
+func (a *App) beginVersionCheckLocked(recs []manifest.InstalledRecord) {
+	workers := tx.DefaultVersionCheckWorkers
+	if len(recs) < workers {
+		workers = len(recs)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	a.state.checkingVersions = true
+	a.state.updateStatuses = make(map[string]tx.UpdateCheckResult, len(recs))
+	a.state.versionCheck = ui.VersionCheckProgressState{
+		Active:    true,
+		StartedAt: time.Now(),
+		Completed: 0,
+		Total:     len(recs),
+		Workers:   workers,
+		Logs:      make([]ui.VersionCheckLogLine, 0, len(recs)),
+	}
+}
+
+func (a *App) runVersionCheckStreaming(ctx context.Context, recs []manifest.InstalledRecord, updateInitStage, resetState bool) (updCnt, upToDateCnt, unknownCnt int, elapsed time.Duration) {
+	if len(recs) == 0 {
+		return 0, 0, 0, 0
+	}
+	a.state.mu.Lock()
+	if resetState || !a.state.versionCheck.Active {
+		a.beginVersionCheckLocked(recs)
+	}
+	startedAt := a.state.versionCheck.StartedAt
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+		a.state.versionCheck.StartedAt = startedAt
+	}
+	a.state.mu.Unlock()
+	a.notifyRedraw()
+
+	defer func() {
+		a.state.mu.Lock()
+		a.state.checkingVersions = false
+		a.state.versionCheck.Active = false
+		a.state.versionCheck.CurrentItem = ""
+		a.state.mu.Unlock()
+		a.notifyRedraw()
+	}()
+
+	onStart := func(rec manifest.InstalledRecord) {
+		a.state.mu.Lock()
+		a.state.versionCheck.CurrentItem = rec.RecID
+		a.state.busyMessage = fmt.Sprintf("원격 최신 버전 조회 중: %s (%d/%d)", rec.RecID, a.state.versionCheck.Completed, a.state.versionCheck.Total)
+		if updateInitStage {
+			a.state.loadingProgress.CurrentLabel = fmt.Sprintf("원격 최신 버전 조회 중: %s (%d/%d)", rec.RecID, a.state.versionCheck.Completed, a.state.versionCheck.Total)
+		}
+		a.state.mu.Unlock()
+		a.notifyRedraw()
+	}
+
+	onEvent := func(ev tx.CheckRecordEvent) {
+		logLine := formatVersionCheckLogLine(ev)
+		a.state.mu.Lock()
+		a.state.updateStatuses[ev.Record.MetaFile] = ev.Result
+		a.state.versionCheck.Completed = ev.Completed
+		a.state.versionCheck.Total = ev.Total
+		a.state.versionCheck.CurrentItem = ev.Record.RecID
+		switch ev.Result.Status {
+		case "updatable":
+			a.state.versionCheck.UpdatableCnt++
+		case "up-to-date":
+			a.state.versionCheck.UpToDateCnt++
+		default:
+			a.state.versionCheck.UnknownCnt++
+		}
+		a.state.versionCheck.Logs = append(a.state.versionCheck.Logs, logLine)
+		if len(a.state.versionCheck.Logs) > 200 {
+			a.state.versionCheck.Logs = a.state.versionCheck.Logs[len(a.state.versionCheck.Logs)-200:]
+		}
+		a.state.busyMessage = fmt.Sprintf("원격 최신 버전 확인 중... (%d/%d) │ %s", ev.Completed, ev.Total, ev.Record.RecID)
+		if updateInitStage {
+			a.state.loadingProgress.Completed = ev.Completed
+			a.state.loadingProgress.Total = ev.Total
+			a.state.loadingProgress.CurrentLabel = fmt.Sprintf("원격 최신 버전 확인 중... (%d/%d)", ev.Completed, ev.Total)
+			for i := range a.state.loadingProgress.Stages {
+				if a.state.loadingProgress.Stages[i].Phase == "versions" {
+					a.state.loadingProgress.Stages[i].Detail = fmt.Sprintf("%d/%d", ev.Completed, ev.Total)
+				}
+			}
+		}
+		a.state.mu.Unlock()
+		a.notifyRedraw()
+	}
+
+	_, statusMap := a.engine.CheckRecordsUpdateStatusStream(ctx, recs, onStart, onEvent)
+
+	for _, res := range statusMap {
+		switch res.Status {
+		case "updatable":
+			updCnt++
+		case "up-to-date":
+			upToDateCnt++
+		default:
+			unknownCnt++
+		}
+	}
+	a.state.mu.Lock()
+	a.state.updateStatuses = statusMap
+	a.state.mu.Unlock()
+	return updCnt, upToDateCnt, unknownCnt, time.Since(startedAt)
+}
+
+func formatVersionCheckLogLine(ev tx.CheckRecordEvent) ui.VersionCheckLogLine {
+	ts := time.Now().Format("15:04:05")
+	switch ev.Result.Status {
+	case "updatable":
+		return ui.VersionCheckLogLine{
+			Timestamp: ts,
+			Status:    "updatable",
+			Icon:      "⬆",
+			Text:      fmt.Sprintf("%s (%s -> %s)", ev.Record.RecID, ev.Record.Version, ev.Result.RemoteVer),
+		}
+	case "up-to-date":
+		return ui.VersionCheckLogLine{
+			Timestamp: ts,
+			Status:    "up-to-date",
+			Icon:      "✓",
+			Text:      fmt.Sprintf("%s (%s)", ev.Record.RecID, ev.Record.Version),
+		}
+	default:
+		reason := strings.TrimSpace(ev.Result.FailReason)
+		if reason == "" {
+			reason = "확인 실패"
+		}
+		return ui.VersionCheckLogLine{
+			Timestamp: ts,
+			Status:    "unknown",
+			Icon:      "?",
+			Text:      fmt.Sprintf("%s (%s)", ev.Record.RecID, reason),
+		}
+	}
 }
 
 // syncInstalledState reloads local installed manifests and immediately re-verifies remote status

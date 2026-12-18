@@ -21,6 +21,7 @@ type Layout struct {
 	SplitBorderX int
 	LeftPane     Box
 	RightPane    Box
+	ListHeaderH  int
 	StatusBar    Box
 	Footer       Box
 	TabBoxes     [4]Box
@@ -53,6 +54,7 @@ func ComputeLayout(width, height int, splitRatio float64) Layout {
 		StatusBar:    Box{X: 0, Y: height - 2, W: width, H: 1},
 		Footer:       Box{X: 0, Y: height - 1, W: width, H: 1},
 		SplitBorderX: -1,
+		ListHeaderH:  2,
 	}
 
 	bodyY := 2

@@ -13,15 +13,7 @@ import (
 
 func readRowText(sim tcell.SimulationScreen, row int) string {
 	w, _ := sim.Size()
-	var b strings.Builder
-	for col := 0; col < w; col++ {
-		mainc, _, _, _ := sim.GetContent(col, row)
-		if mainc == 0 {
-			continue
-		}
-		b.WriteRune(mainc)
-	}
-	return b.String()
+	return readRowSlice(sim, row, 0, w)
 }
 
 func TestDisplayWidthAndCJKTruncation(t *testing.T) {
@@ -243,12 +235,15 @@ func findCellSubstringCol(sim tcell.SimulationScreen, row, maxX int, substr stri
 
 func readRowSlice(sim tcell.SimulationScreen, row, startCol, width int) string {
 	var b strings.Builder
-	for col := startCol; col < startCol+width; col++ {
-		mainc, _, _, _ := sim.GetContent(col, row)
-		if mainc == 0 {
-			continue
+	for col := startCol; col < startCol+width; {
+		mainc, _, _, cw := sim.GetContent(col, row)
+		if cw < 1 {
+			cw = 1
 		}
-		b.WriteRune(mainc)
+		if mainc != 0 {
+			b.WriteRune(mainc)
+		}
+		col += cw
 	}
 	return b.String()
 }
@@ -352,4 +347,156 @@ func TestInstalledVersionNeverTruncatedAndCatalogsIDAligned(t *testing.T) {
 	if !strings.Contains(catRow1, "…") {
 		t.Fatalf("expected ellipsis for truncated long catalog ID, got %q", catRow1)
 	}
+}
+
+func TestVersionCheckProgressVisualization(t *testing.T) {
+	sim := tcell.NewSimulationScreen("UTF-8")
+	if err := sim.Init(); err != nil {
+		t.Fatalf("sim.Init failed: %v", err)
+	}
+	defer sim.Fini()
+
+	theme := DefaultTheme()
+	now := time.Date(2026, 12, 18, 16, 35, 51, 0, time.Local)
+	vm := &ViewModel{
+		Version:        "v1.0.0",
+		Hostname:       "ubuntu24044",
+		Now:            now,
+		SpinnerFrame:   1, // "⠙"
+		SplitRatio:     0.52,
+		SourceMode:     config.SourceRemote,
+		SourceLabel:    "parkjunhong/shellscripts",
+		ScopeLabel:     "local (~/.local/bin)",
+		ActiveTab:      TabInstalled,
+		Busy:           true,
+		InstalledScope: "all",
+		InstalledSort:  "id",
+		InstalledTotal: 44,
+		VersionCheck: VersionCheckProgressState{
+			Active:       true,
+			StartedAt:    now.Add(-1400 * time.Millisecond),
+			Completed:    23,
+			Total:        44,
+			Workers:      8,
+			CurrentItem:  "net/nicctl",
+			UpdatableCnt: 2,
+			UpToDateCnt:  21,
+			UnknownCnt:   0,
+			Logs: []VersionCheckLogLine{
+				{Timestamp: "16:35:50", Status: "up-to-date", Icon: "✓", Text: "git/git-commit (2026.12.01.1)"},
+				{Timestamp: "16:35:51", Status: "updatable", Icon: "⬆", Text: "net/nicctl (2026.12.17.6 -> 2026.12.17.7)"},
+			},
+		},
+		InstalledItems: []InstalledItem{
+			{
+				Record: manifest.InstalledRecord{
+					RecType:     "tool",
+					RecID:       "net/nicctl",
+					Name:        "nicctl",
+					Scope:       "local",
+					Version:     "2026.12.17.6",
+					PrimaryPath: "/home/u/.local/bin/nicctl",
+					SourceType:  "script",
+				},
+				Status: "checking",
+			},
+			{
+				Record: manifest.InstalledRecord{
+					RecType:     "tool",
+					RecID:       "git/git-commit",
+					Name:        "git-commit",
+					Scope:       "local",
+					Version:     "2026.12.01.1",
+					PrimaryPath: "/home/u/.local/bin/git-commit",
+					SourceType:  "script",
+				},
+				Status: "up-to-date",
+			},
+		},
+	}
+
+	sim.SetSize(111, 48)
+	layout := Render(sim, vm, theme)
+
+	// 1. Header keeps @hostname < [Issues] < clock and displays active check badge & current item.
+	hdr := readRowText(sim, 0)
+	if !strings.Contains(hdr, "[조회중 52%]") {
+		t.Fatalf("expected [조회중 52%%] badge in header, got %q", hdr)
+	}
+	idxHost := strings.Index(hdr, "@ubuntu24044")
+	idxIssues := strings.Index(hdr, "[Issues]")
+	idxClock := strings.Index(hdr, "2026-12-18 16:35")
+	if !(idxHost >= 0 && idxHost < idxIssues && idxIssues < idxClock) {
+		t.Fatalf("header order broken while checking: host=%d issues=%d clock=%d (%q)", idxHost, idxIssues, idxClock, hdr)
+	}
+
+	// 2. Tab bar [1] displays live spinner and percentage.
+	tabRow := readRowText(sim, 1)
+	if !strings.Contains(tabRow, "⠙") || !strings.Contains(tabRow, "52%") {
+		t.Fatalf("expected spinner and 52%% in tab bar, got %q", tabRow)
+	}
+
+	// 3. Left pane shows 2-row inline progress banner (ListHeaderH == 4) and animated checking row.
+	if layout.ListHeaderH != 4 {
+		t.Fatalf("expected ListHeaderH=4 with active progress banner, got %d", layout.ListHeaderH)
+	}
+	bannerRow1 := readRowSlice(sim, layout.LeftPane.Y+2, layout.LeftPane.X, layout.LeftPane.W)
+	bannerRow2 := readRowSlice(sim, layout.LeftPane.Y+3, layout.LeftPane.X, layout.LeftPane.W)
+	if !strings.Contains(bannerRow1, "⠙") || !strings.Contains(bannerRow1, "52%") || !strings.Contains(bannerRow1, "23/44") {
+		t.Fatalf("unexpected left banner row 1: %q", bannerRow1)
+	}
+	if !strings.Contains(bannerRow2, "net/nicctl") {
+		t.Fatalf("expected current item in left banner row 2, got %q", bannerRow2)
+	}
+	firstItemRow := readRowSlice(sim, layout.LeftPane.Y+layout.ListHeaderH, layout.LeftPane.X, layout.LeftPane.W)
+	if !strings.Contains(firstItemRow, "⠙ 확인중") {
+		t.Fatalf("expected animated checking spinner on row 0, got %q", firstItemRow)
+	}
+
+	// 4. Right detail pane shows high-contrast animated Status (NOT grey Muted) and real-time check progress/log.
+	var rightDump strings.Builder
+	statusRow := -1
+	for y := layout.RightPane.Y; y < layout.RightPane.Y+layout.RightPane.H; y++ {
+		line := readRowSlice(sim, y, layout.RightPane.X, layout.RightPane.W)
+		rightDump.WriteString(line)
+		rightDump.WriteByte('\n')
+		if strings.Contains(line, "Status :") && strings.Contains(line, "원격 최신 버전 조회 중") {
+			statusRow = y
+		}
+	}
+	if statusRow < 0 {
+		t.Fatalf("expected animated checking Status line in right pane, got:\n%s", rightDump.String())
+	}
+	statusLine := readRowSlice(sim, statusRow, layout.RightPane.X, layout.RightPane.W)
+	if !strings.Contains(statusLine, "⠙") || !strings.Contains(statusLine, "1.4s") {
+		t.Fatalf("expected spinner and elapsed time on Status line, got %q", statusLine)
+	}
+	_, _, statusCellStyle, _ := sim.GetContent(layout.RightPane.X+2, statusRow)
+	gotFg, _, gotAttrs := statusCellStyle.Decompose()
+	mutedFg, _, _ := theme.Muted.Decompose()
+	wantFg, _, _ := theme.BadgeUpdate.Decompose()
+	if gotFg == mutedFg {
+		t.Fatalf("expected high-contrast Status style instead of grey Muted")
+	}
+	if gotFg != wantFg || gotAttrs&tcell.AttrBold == 0 {
+		t.Fatalf("expected bold BadgeUpdate foreground on checking Status line, got fg=%v attrs=%v", gotFg, gotAttrs)
+	}
+	rightText := rightDump.String()
+	for _, want := range []string{"원격 최신 버전 조회 진행 중", "현재 작업 : net/nicctl", "실시간 조회 목록", "git/git-commit"} {
+		if !strings.Contains(rightText, want) {
+			t.Fatalf("expected %q in right detail pane during version check, got:\n%s", want, rightText)
+		}
+	}
+
+	// 5. Bottom status bar displays highlighted badge, progress bar, percentage, and current item.
+	statusBar := readRowText(sim, layout.StatusBar.Y)
+	for _, want := range []string{"조회중", "52%", "23/44", "net/nicctl"} {
+		if !strings.Contains(statusBar, want) {
+			t.Fatalf("expected %q in status bar, got %q", want, statusBar)
+		}
+	}
+
+	// 6. Narrow terminal (80x24) renders cleanly without panicking.
+	sim.SetSize(80, 24)
+	Render(sim, vm, theme)
 }

@@ -16,6 +16,9 @@ import (
 	"github.com/parkjunhong/sciectl/src/internal/release"
 )
 
+// DefaultVersionCheckWorkers is the maximum number of concurrent workers used for remote version checks.
+const DefaultVersionCheckWorkers = 8
+
 // UpdateCheckResult holds the remote comparison status for an installed record.
 type UpdateCheckResult struct {
 	Status     string // "updatable" | "up-to-date" | "unknown"
@@ -26,20 +29,61 @@ type UpdateCheckResult struct {
 // CheckProgressFunc reports (completed, total) during parallel version checks.
 type CheckProgressFunc func(completed, total int)
 
+// CheckRecordEvent holds the completion result and progress counters for a single installed record check.
+type CheckRecordEvent struct {
+	Record    manifest.InstalledRecord
+	Result    UpdateCheckResult
+	Completed int
+	Total     int
+}
+
+// CheckStartFunc is invoked right before a worker checks a record's remote latest version.
+type CheckStartFunc func(rec manifest.InstalledRecord)
+
+// CheckEventFunc is invoked immediately after a worker finishes checking a record's remote latest version.
+type CheckEventFunc func(ev CheckRecordEvent)
+
 // CheckRecordsUpdateStatus concurrently checks remote latest versions for all records.
 func (e *Engine) CheckRecordsUpdateStatus(
 	ctx context.Context,
 	records []manifest.InstalledRecord,
 	progress CheckProgressFunc,
 ) (bool, map[string]UpdateCheckResult) {
+	var onEvent CheckEventFunc
+	if progress != nil {
+		onEvent = func(ev CheckRecordEvent) {
+			progress(ev.Completed, ev.Total)
+		}
+	}
+	return e.CheckRecordsUpdateStatusStream(ctx, records, nil, onEvent)
+}
+
+// CheckRecordsUpdateStatusStream concurrently checks remote latest versions for all records
+// and streams per-record start/completion events as each worker progresses.
+func (e *Engine) CheckRecordsUpdateStatusStream(
+	ctx context.Context,
+	records []manifest.InstalledRecord,
+	onStart CheckStartFunc,
+	onEvent CheckEventFunc,
+) (bool, map[string]UpdateCheckResult) {
 	results := make(map[string]UpdateCheckResult, len(records))
 	if len(records) == 0 {
 		return true, results
 	}
 
+	total := len(records)
 	if !e.src.CheckReachable(ctx) {
-		for _, rec := range records {
-			results[rec.MetaFile] = UpdateCheckResult{Status: "unknown", FailReason: "Offline"}
+		for idx, rec := range records {
+			res := UpdateCheckResult{Status: "unknown", FailReason: "Offline"}
+			results[rec.MetaFile] = res
+			if onEvent != nil {
+				onEvent(CheckRecordEvent{
+					Record:    rec,
+					Result:    res,
+					Completed: idx + 1,
+					Total:     total,
+				})
+			}
 		}
 		return false, results
 	}
@@ -47,8 +91,7 @@ func (e *Engine) CheckRecordsUpdateStatus(
 		e.src.ResolveRemoteCacheToken(ctx)
 	}
 
-	total := len(records)
-	workers := 8
+	workers := DefaultVersionCheckWorkers
 	if total < workers {
 		workers = total
 	}
@@ -71,13 +114,24 @@ func (e *Engine) CheckRecordsUpdateStatus(
 		go func() {
 			defer wg.Done()
 			for rec := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if onStart != nil {
+					onStart(rec)
+				}
 				res := e.checkOneRecord(ctx, rec)
 				mu.Lock()
 				results[rec.MetaFile] = res
 				mu.Unlock()
 				done := int(completed.Add(1))
-				if progress != nil {
-					progress(done, total)
+				if onEvent != nil {
+					onEvent(CheckRecordEvent{
+						Record:    rec,
+						Result:    res,
+						Completed: done,
+						Total:     total,
+					})
 				}
 			}
 		}()

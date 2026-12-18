@@ -138,7 +138,7 @@ func (a *App) Run(parentCtx context.Context) error {
 			needDraw := false
 			a.state.mu.Lock()
 			a.state.now = now
-			if a.state.loadingCount > 0 || a.state.loadingProgress.Active || a.state.progressModal.Active {
+			if a.state.loadingCount > 0 || a.state.loadingProgress.Active || a.state.progressModal.Active || a.state.versionCheck.Active {
 				a.state.spinnerFrame++
 				needDraw = true
 			}
@@ -190,7 +190,7 @@ func (a *App) hitZones() input.HitZones {
 			W: a.lastLayout.LeftPane.W,
 			H: a.lastLayout.LeftPane.H,
 		},
-		ListHeaderH: 2,
+		ListHeaderH: maxListHeaderH(a.lastLayout.ListHeaderH),
 		PreviewRect: input.Rect{
 			X: a.lastLayout.RightPane.X,
 			Y: a.lastLayout.RightPane.Y,
@@ -203,6 +203,13 @@ func (a *App) hitZones() input.HitZones {
 		hz.TabRects[i] = input.Rect{X: tb.X, Y: tb.Y, W: tb.W, H: tb.H}
 	}
 	return hz
+}
+
+func maxListHeaderH(h int) int {
+	if h <= 0 {
+		return 2
+	}
+	return h
 }
 
 // handleEvent processes a single tcell event; returns true when the app should exit.
