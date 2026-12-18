@@ -500,3 +500,83 @@ func TestVersionCheckProgressVisualization(t *testing.T) {
 	sim.SetSize(80, 24)
 	Render(sim, vm, theme)
 }
+
+func TestComponentsAndCatalogsTabCountAndLoadingSpinner(t *testing.T) {
+	sim := tcell.NewSimulationScreen("UTF-8")
+	if err := sim.Init(); err != nil {
+		t.Fatalf("sim.Init failed: %v", err)
+	}
+	defer sim.Fini()
+
+	theme := DefaultTheme()
+	now := time.Date(2026, 12, 18, 18, 30, 0, 0, time.Local)
+
+	// 1. During initial loading before Catalogs/Components finish -> spinner shown on [2] and [3].
+	vmLoading := &ViewModel{
+		Version:      "v1.0.2",
+		Hostname:     "ubuntu",
+		Now:          now,
+		SpinnerFrame: 1, // "⠙"
+		SplitRatio:   0.52,
+		ActiveTab:    TabInstalled,
+		LoadingProgress: LoadingProgressState{
+			Active:    true,
+			StartedAt: now.Add(-500 * time.Millisecond),
+		},
+	}
+	sim.SetSize(111, 48)
+	Render(sim, vmLoading, theme)
+	tabLoading := readRowText(sim, 1)
+	if !strings.Contains(tabLoading, "[2] ⠙ Catalogs") {
+		t.Fatalf("expected loading spinner on [2] Catalogs tab, got %q", tabLoading)
+	}
+	if !strings.Contains(tabLoading, "[3] ⠙ Components") {
+		t.Fatalf("expected loading spinner on [3] Components tab, got %q", tabLoading)
+	}
+
+	// 2. After loading finishes -> [2] Catalogs (13) and [3] Components (123) on 111 cols.
+	vmLoaded := &ViewModel{
+		Version:        "v1.0.2",
+		Hostname:       "ubuntu",
+		Now:            now,
+		SplitRatio:     0.52,
+		ActiveTab:      TabInstalled,
+		InstalledTotal: 45,
+		CatalogCount:   13,
+		ComponentCount: 123,
+	}
+	Render(sim, vmLoaded, theme)
+	tabWide := readRowText(sim, 1)
+	if !strings.Contains(tabWide, "[2] Catalogs (13)") {
+		t.Fatalf("expected [2] Catalogs (13) on 111-col tab bar, got %q", tabWide)
+	}
+	if !strings.Contains(tabWide, "[3] Components (123)") {
+		t.Fatalf("expected [3] Components (123) on 111-col tab bar, got %q", tabWide)
+	}
+
+	// 3. Narrow 80-col terminal compacts [3] Components(123) cleanly without ellipsis truncation.
+	sim.SetSize(80, 24)
+	Render(sim, vmLoaded, theme)
+	tabNarrow := readRowText(sim, 1)
+	if !strings.Contains(tabNarrow, "[3] Components(123)") {
+		t.Fatalf("expected compact [3] Components(123) on 80-col tab bar, got %q", tabNarrow)
+	}
+	if strings.Contains(tabNarrow, "…") {
+		t.Fatalf("expected no ellipsis truncation on 80-col tab bar, got %q", tabNarrow)
+	}
+
+	// 4. When loading is inactive with 0 components -> shows (0), never stuck on spinner.
+	vmEmpty := &ViewModel{
+		Version:    "v1.0.2",
+		Hostname:   "ubuntu",
+		Now:        now,
+		SplitRatio: 0.52,
+		ActiveTab:  TabInstalled,
+	}
+	sim.SetSize(111, 48)
+	Render(sim, vmEmpty, theme)
+	tabEmpty := readRowText(sim, 1)
+	if !strings.Contains(tabEmpty, "[3] Components (0)") {
+		t.Fatalf("expected [3] Components (0) when idle and empty, got %q", tabEmpty)
+	}
+}
