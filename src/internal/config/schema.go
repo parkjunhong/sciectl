@@ -62,6 +62,7 @@ type RuntimeConfig struct {
 	HomeDir          string
 	BashEnvFile      string
 	XDGStateHome     string
+	GlobalStateDir   string // Optional override for /var/lib/sciectl (primarily for isolated tests)
 	XDGCacheHome     string
 	XDGDataHome      string
 	XDGConfigHome    string
@@ -256,9 +257,13 @@ func (c *RuntimeConfig) LocalToolsManifestDir() string {
 	return filepath.Join(c.XDGStateHome, "sciectl", "installed", "tools")
 }
 
-// GlobalToolsManifestDir returns /var/lib/sciectl/installed/tools.
+// GlobalToolsManifestDir returns /var/lib/sciectl/installed/tools (or <GlobalStateDir>/installed/tools when overridden).
 func (c *RuntimeConfig) GlobalToolsManifestDir() string {
-	return "/var/lib/sciectl/installed/tools"
+	base := strings.TrimSpace(c.GlobalStateDir)
+	if base == "" {
+		base = "/var/lib/sciectl"
+	}
+	return filepath.Join(base, "installed", "tools")
 }
 
 // KeysManifestDir returns ~/.local/state/sciectl/installed/keys.

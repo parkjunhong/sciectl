@@ -201,12 +201,8 @@ func (u *Updater) ApplyTag(ctx context.Context, tag string) error {
 		return err
 	}
 
-	scope := "local"
-	useSudo := false
-	if strings.HasPrefix(u.exePath, "/usr/") || !canWriteTarget(u.exePath) {
-		scope = "global"
-		useSudo = !canWriteTarget(u.exePath)
-	}
+	scope := u.ResolveScope()
+	useSudo := !canReplaceInDir(filepath.Dir(u.exePath))
 	binSHA := manifest.SHA256File(newBin)
 	if err := manifest.AtomicMoveFile(ctx, newBin, u.exePath, useSudo, 0o755, u.cfg.TargetOS); err != nil {
 		return fmt.Errorf("바이너리 원자적 교체 실패: %w", err)
@@ -218,6 +214,8 @@ func (u *Updater) ApplyTag(ctx context.Context, tag string) error {
 		if compData, rErr := os.ReadFile(srcComp); rErr == nil && len(compData) > 0 {
 			if cp, cpErr := u.engine.InstallCompletion(ctx, "", "sciectl", scope, true, compData, true); cpErr == nil {
 				compPath = cp
+			} else {
+				u.printf("⚠️  [sciectl] 자동완성 갱신 경고 (%s): %v\n", scope, cpErr)
 			}
 		}
 	}
@@ -227,6 +225,8 @@ func (u *Updater) ApplyTag(ctx context.Context, tag string) error {
 		srcMan := filepath.Join(rootDir, filepath.FromSlash(spec.ManDir))
 		if mp, mpErr := u.engine.InstallManpagesFromDir(ctx, srcMan, scope); mpErr == nil {
 			manPaths = mp
+		} else {
+			u.printf("⚠️  [sciectl] man 페이지 갱신 경고 (%s): %v\n", scope, mpErr)
 		}
 	}
 
@@ -288,19 +288,107 @@ func isLocalGitWorktree(ctx context.Context, dir string) bool {
 	return exec.CommandContext(cmdCtx, gitBin, "-C", dir, "rev-parse", "--is-inside-work-tree").Run() == nil
 }
 
-func canWriteTarget(path string) bool {
-	info, err := os.Stat(path)
+// ResolveScope determines the installation scope ("local" or "global") of the running sciectl binary.
+// It inspects the executable path and existing manifests rather than probing O_WRONLY on the running binary,
+// preventing Linux ETXTBSY errors from misclassifying local binaries as global.
+func (u *Updater) ResolveScope() string {
+	exe := normalizePath(u.exePath)
+	if exe == "" {
+		return "local"
+	}
+
+	homeDir := ""
+	if u.cfg != nil {
+		homeDir = normalizePath(u.cfg.HomeDir)
+	}
+	if homeDir != "" && isPathWithinDir(exe, homeDir) {
+		return "local"
+	}
+
+	if u.store != nil {
+		if manifestMatchesBin(filepath.Join(u.store.ToolsDir("local"), "sciectl.meta"), exe) {
+			return "local"
+		}
+		if manifestMatchesBin(filepath.Join(u.store.ToolsDir("global"), "sciectl.meta"), exe) {
+			return "global"
+		}
+	}
+
+	if isSystemGlobalPath(exe) {
+		return "global"
+	}
+	return "local"
+}
+
+// NeedsSudo reports whether self-updating the running binary or its companion/manifest files requires sudo.
+func (u *Updater) NeedsSudo() bool {
+	if u.exePath == "" {
+		return false
+	}
+	if !canReplaceInDir(filepath.Dir(u.exePath)) {
+		return true
+	}
+	if u.ResolveScope() == "global" && u.cfg != nil && u.cfg.TargetOS != "darwin" {
+		return os.Geteuid() != 0
+	}
+	return false
+}
+
+// canReplaceInDir verifies whether a file inside dir can be atomically replaced via rename(2)
+// without opening a running executable O_WRONLY (which fails with ETXTBSY on Linux).
+func canReplaceInDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".sciectl_wtest.*")
 	if err != nil {
-		return errors.Is(err, os.ErrNotExist)
-	}
-	if info.IsDir() {
 		return false
 	}
-	f, openErr := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
-	if openErr != nil {
+	tmpPath := f.Name()
+	closeErr := f.Close()
+	rmErr := os.Remove(tmpPath)
+	if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 		return false
 	}
-	return f.Close() == nil
+	return closeErr == nil
+}
+
+func normalizePath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(trimmed); err == nil && resolved != "" {
+		trimmed = resolved
+	}
+	return filepath.Clean(trimmed)
+}
+
+func isPathWithinDir(target, dir string) bool {
+	if target == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(dir, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func isSystemGlobalPath(p string) bool {
+	prefixes := []string{"/usr/", "/bin/", "/sbin/", "/opt/homebrew/"}
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func manifestMatchesBin(metaPath, normalizedExe string) bool {
+	fields := manifest.ParseMetaFile(metaPath)
+	binPath := normalizePath(fields["BIN_PATH"])
+	return binPath != "" && binPath == normalizedExe
 }
 
 func mergeEnv(env []string, key, val string) []string {
