@@ -860,7 +860,7 @@ func (a *App) executePendingInModal(ctx context.Context) {
 
 	// If sudo password is genuinely required (non-dry-run privileged step & sudo -n true fails),
 	// perform minimal sudo -v authentication before returning immediately into the in-tool dialog.
-	if needsInteractiveSudo(kind, plan, recs, modal, a.cfg.TargetOS) {
+	if needsInteractiveSudo(kind, plan, recs, modal, a.cfg.TargetOS, a.selfUpdater) {
 		if err := ensureSudoCached(ctx, a.screen, a.opts.Stdin, a.opts.Stdout); err != nil {
 			a.setStatusError(fmt.Sprintf("sudo 인증 실패: %v", err))
 			a.state.mu.Lock()
@@ -1042,7 +1042,7 @@ func describePendingJob(kind pendingExecKind, plan *catalog.TransactionPlan, rec
 	}
 }
 
-func needsInteractiveSudo(kind pendingExecKind, plan *catalog.TransactionPlan, recs []manifest.InstalledRecord, modal ui.TxModalState, targetOS string) bool {
+func needsInteractiveSudo(kind pendingExecKind, plan *catalog.TransactionPlan, recs []manifest.InstalledRecord, modal ui.TxModalState, targetOS string, updater *selfupdate.Updater) bool {
 	if modal.DryRun || targetOS == "darwin" {
 		return false
 	}
@@ -1064,6 +1064,10 @@ func needsInteractiveSudo(kind pendingExecKind, plan *catalog.TransactionPlan, r
 				need = true
 				break
 			}
+		}
+	case pendingSelfUpdate:
+		if updater != nil && updater.NeedsSudo() {
+			need = true
 		}
 	}
 	if !need {

@@ -39,18 +39,19 @@ func setupTestApp(t *testing.T) (*App, tcell.SimulationScreen, func()) {
 	}
 
 	cfg := &config.RuntimeConfig{
-		Version:       "v1.0.0",
-		Hostname:      "testhost",
-		SourceMode:    config.SourceLocal,
-		RepoDir:       repo,
-		HomeDir:       tmp,
-		BashEnvFile:   filepath.Join(tmp, ".bashrc"),
-		XDGStateHome:  filepath.Join(tmp, "state"),
-		XDGCacheHome:  filepath.Join(tmp, "cache"),
-		XDGDataHome:   filepath.Join(tmp, "data"),
-		XDGConfigHome: filepath.Join(tmp, "cfg"),
-		TargetOS:      "linux",
-		Settings:      config.DefaultSettings(),
+		Version:        "v1.0.0",
+		Hostname:       "testhost",
+		SourceMode:     config.SourceLocal,
+		RepoDir:        repo,
+		HomeDir:        tmp,
+		BashEnvFile:    filepath.Join(tmp, ".bashrc"),
+		XDGStateHome:   filepath.Join(tmp, "state"),
+		GlobalStateDir: filepath.Join(tmp, "global-state"),
+		XDGCacheHome:   filepath.Join(tmp, "cache"),
+		XDGDataHome:    filepath.Join(tmp, "data"),
+		XDGConfigHome:  filepath.Join(tmp, "cfg"),
+		TargetOS:       "linux",
+		Settings:       config.DefaultSettings(),
 	}
 	src := registry.NewSource(cfg)
 	store := manifest.NewStore(cfg)
