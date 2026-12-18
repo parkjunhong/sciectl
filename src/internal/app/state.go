@@ -313,6 +313,10 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 	if s.catalogIndex != nil {
 		catCount = len(s.catalogIndex.Order)
 	}
+	compCount := 0
+	if s.compIndex != nil {
+		compCount = len(s.compIndex.Tools) + len(s.compIndex.Installers) + len(s.compIndex.Commands) + len(s.compIndex.Keys)
+	}
 
 	// Copy slices for race-free rendering
 	lp := s.loadingProgress
@@ -369,6 +373,7 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 		ComponentItems:  compItems,
 		ComponentCursor: compCur,
 		ComponentFilter: s.compFilter,
+		ComponentCount:  compCount,
 		Maintenance:     s.maint,
 		ActiveModal:     s.activeModal,
 		TxModal:         s.txModal,

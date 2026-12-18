@@ -201,6 +201,7 @@ type ViewModel struct {
 	ComponentItems  []ComponentItem
 	ComponentCursor int
 	ComponentFilter string // "all" | "tool" | "installer" | "command" | "ssh-key"
+	ComponentCount  int
 
 	// Tab 4: Maintenance
 	Maintenance MaintenanceState
@@ -393,10 +394,42 @@ func renderTabBar(screen tcell.Screen, layout Layout, vm *ViewModel, theme Theme
 			instLabel = fmt.Sprintf(" [1] %s Installed...", frame)
 		}
 	}
+	catLabel := fitTabLabel(
+		layout.TabBoxes[1].W,
+		fmt.Sprintf(" [2] Catalogs (%d)", vm.CatalogCount),
+		fmt.Sprintf(" [2] Catalogs(%d)", vm.CatalogCount),
+		fmt.Sprintf(" [2] Cat (%d)", vm.CatalogCount),
+	)
+	if vm.LoadingProgress.Active && vm.CatalogCount == 0 {
+		catLabel = fitTabLabel(
+			layout.TabBoxes[1].W,
+			fmt.Sprintf(" [2] %s Catalogs", frame),
+			fmt.Sprintf(" [2] %s Cat", frame),
+		)
+	}
+
+	compCount := vm.ComponentCount
+	if compCount == 0 && len(vm.ComponentItems) > 0 {
+		compCount = len(vm.ComponentItems)
+	}
+	compLabel := fitTabLabel(
+		layout.TabBoxes[2].W,
+		fmt.Sprintf(" [3] Components (%d)", compCount),
+		fmt.Sprintf(" [3] Components(%d)", compCount),
+		fmt.Sprintf(" [3] Comp (%d)", compCount),
+	)
+	if vm.LoadingProgress.Active && compCount == 0 {
+		compLabel = fitTabLabel(
+			layout.TabBoxes[2].W,
+			fmt.Sprintf(" [3] %s Components", frame),
+			fmt.Sprintf(" [3] %s Comp", frame),
+		)
+	}
+
 	labels := [4]string{
 		instLabel,
-		fmt.Sprintf(" [2] Catalogs (%d)", vm.CatalogCount),
-		" [3] Components",
+		catLabel,
+		compLabel,
 		" [4] Maintenance",
 	}
 	for i := 0; i < 4; i++ {
@@ -408,6 +441,18 @@ func renderTabBar(screen tcell.Screen, layout Layout, vm *ViewModel, theme Theme
 		FillRect(screen, tb.X, tb.Y, tb.W, tb.H, style)
 		DrawText(screen, tb.X, tb.Y, tb.W, labels[i], style)
 	}
+}
+
+func fitTabLabel(maxW int, candidates ...string) string {
+	for _, cand := range candidates {
+		if DisplayWidth(cand) <= maxW {
+			return cand
+		}
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[len(candidates)-1]
 }
 
 func renderLoadingPanel(screen tcell.Screen, layout Layout, vm *ViewModel, theme Theme) {
