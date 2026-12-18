@@ -57,6 +57,28 @@ type LoadingProgressState struct {
 	Logs         []string
 }
 
+// VersionCheckLogLine represents a single timestamped check completion entry displayed in real time.
+type VersionCheckLogLine struct {
+	Timestamp string
+	Status    string // "updatable" | "up-to-date" | "unknown"
+	Icon      string
+	Text      string
+}
+
+// VersionCheckProgressState holds real-time progress state for remote version checking in [1] Installed.
+type VersionCheckProgressState struct {
+	Active       bool
+	StartedAt    time.Time
+	Completed    int
+	Total        int
+	Workers      int
+	CurrentItem  string
+	UpdatableCnt int
+	UpToDateCnt  int
+	UnknownCnt   int
+	Logs         []VersionCheckLogLine
+}
+
 // ProgressModalState holds live state for the in-tool Install/Update/Remove/Rebuild/SelfUpdate dialog.
 type ProgressModalState struct {
 	Title        string
@@ -156,6 +178,7 @@ type ViewModel struct {
 	BusyMessage     string
 	Loading         bool
 	LoadingProgress LoadingProgressState
+	VersionCheck    VersionCheckProgressState
 	SearchActive    bool
 	SearchQuery     string
 	PreviewScroll   int
@@ -204,7 +227,7 @@ func Render(screen tcell.Screen, vm *ViewModel, theme Theme) Layout {
 	} else {
 		switch vm.ActiveTab {
 		case TabInstalled:
-			renderInstalledPanel(screen, layout, vm, theme)
+			layout.ListHeaderH = renderInstalledPanel(screen, layout, vm, theme)
 		case TabCatalogs:
 			renderCatalogsPanel(screen, layout, vm, theme)
 		case TabComponents:
@@ -301,12 +324,52 @@ func renderHeader(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) Box 
 	}
 
 	if curX < rightLimit {
-		modeTag := fmt.Sprintf("Remote: %s", vm.SourceLabel)
-		if vm.SourceMode == config.SourceLocal {
-			modeTag = fmt.Sprintf("Local: %s", vm.SourceLabel)
+		frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+		switch {
+		case vm.VersionCheck.Active:
+			pct := versionCheckPercent(vm.VersionCheck)
+			badge := " [조회중] "
+			if pct >= 0 {
+				badge = fmt.Sprintf(" [조회중 %d%%] ", pct)
+			}
+			badgeW := DisplayWidth(badge)
+			if curX+1+badgeW <= rightLimit {
+				curX++
+				DrawText(screen, curX, box.Y, badgeW, badge, theme.HeaderBusyBadge)
+				curX += badgeW
+			}
+			if curX < rightLimit {
+				var detail string
+				if cur := strings.TrimSpace(vm.VersionCheck.CurrentItem); cur != "" {
+					detail = fmt.Sprintf(" %s (%d/%d) %s", frame, vm.VersionCheck.Completed, vm.VersionCheck.Total, cur)
+				} else {
+					detail = fmt.Sprintf(" %s 원격 버전 조회 (%d/%d)", frame, vm.VersionCheck.Completed, vm.VersionCheck.Total)
+				}
+				DrawText(screen, curX, box.Y, rightLimit-curX, detail, theme.HeaderAccent)
+			}
+		case vm.Busy || vm.Loading:
+			badge := " [작업중] "
+			badgeW := DisplayWidth(badge)
+			if curX+1+badgeW <= rightLimit {
+				curX++
+				DrawText(screen, curX, box.Y, badgeW, badge, theme.HeaderBusyBadge)
+				curX += badgeW
+			}
+			if curX < rightLimit {
+				busyText := vm.BusyMessage
+				if busyText == "" {
+					busyText = "데이터를 불러오는 중..."
+				}
+				DrawText(screen, curX, box.Y, rightLimit-curX, fmt.Sprintf(" %s %s", frame, busyText), theme.HeaderAccent)
+			}
+		default:
+			modeTag := fmt.Sprintf("Remote: %s", vm.SourceLabel)
+			if vm.SourceMode == config.SourceLocal {
+				modeTag = fmt.Sprintf("Local: %s", vm.SourceLabel)
+			}
+			meta := fmt.Sprintf(" │ %s │ Scope: %s", modeTag, vm.ScopeLabel)
+			DrawText(screen, curX, box.Y, rightLimit-curX, meta, theme.Header)
 		}
-		meta := fmt.Sprintf(" │ %s │ Scope: %s", modeTag, vm.ScopeLabel)
-		DrawText(screen, curX, box.Y, rightLimit-curX, meta, theme.Header)
 	}
 
 	return issuesBox
@@ -317,6 +380,18 @@ func renderTabBar(screen tcell.Screen, layout Layout, vm *ViewModel, theme Theme
 	instLabel := fmt.Sprintf(" [1] Installed (%d)", vm.InstalledTotal)
 	if vm.LoadingProgress.Active && vm.InstalledTotal == 0 {
 		instLabel = fmt.Sprintf(" [1] %s Loading...", frame)
+	} else if vm.VersionCheck.Active {
+		pct := versionCheckPercent(vm.VersionCheck)
+		if pct >= 0 {
+			full := fmt.Sprintf(" [1] %s Installed (%d/%d · %d%%)", frame, vm.VersionCheck.Completed, vm.VersionCheck.Total, pct)
+			if DisplayWidth(full) <= layout.TabBoxes[0].W {
+				instLabel = full
+			} else {
+				instLabel = fmt.Sprintf(" [1] %s Installed %d%%", frame, pct)
+			}
+		} else {
+			instLabel = fmt.Sprintf(" [1] %s Installed...", frame)
+		}
 	}
 	labels := [4]string{
 		instLabel,
@@ -441,17 +516,80 @@ func renderLoadingPanel(screen tcell.Screen, layout Layout, vm *ViewModel, theme
 
 func renderStatusBar(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) {
 	FillRect(screen, box.X, box.Y, box.W, box.H, theme.StatusBar)
-	statusStyle := theme.StatusBar
-	var msg string
+	if box.W < 4 {
+		return
+	}
+
+	if vm.VersionCheck.Active {
+		frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+		elapsed := elapsedSeconds(vm.VersionCheck.StartedAt, vm.Now)
+		curX := box.X
+
+		badge := fmt.Sprintf(" %s 조회중 ", frame)
+		badgeW := DisplayWidth(badge)
+		if badgeW < box.W {
+			DrawText(screen, curX, box.Y, badgeW, badge, theme.StatusBarBadge)
+			curX += badgeW
+		}
+
+		var progText string
+		if box.W >= 72 {
+			barW := 12
+			if box.W < 96 {
+				barW = 8
+			}
+			progText = fmt.Sprintf(" %s · %.1fs", BuildProgressBar(barW, vm.VersionCheck.Completed, vm.VersionCheck.Total, vm.SpinnerFrame), elapsed)
+		} else if pct := versionCheckPercent(vm.VersionCheck); pct >= 0 {
+			progText = fmt.Sprintf(" %d%% (%d/%d · %.1fs)", pct, vm.VersionCheck.Completed, vm.VersionCheck.Total, elapsed)
+		} else {
+			progText = fmt.Sprintf(" %.1fs", elapsed)
+		}
+		progW := DisplayWidth(progText)
+		if curX < box.X+box.W {
+			drawW := minInt(progW, box.X+box.W-curX)
+			DrawText(screen, curX, box.Y, drawW, progText, theme.StatusBarProgress)
+			curX += drawW
+		}
+
+		if curX < box.X+box.W-2 {
+			curItem := strings.TrimSpace(vm.VersionCheck.CurrentItem)
+			detail := " │ 설치 항목 원격 최신 버전 병렬 조회 중..."
+			if curItem != "" {
+				detail = fmt.Sprintf(" │ 현재: %s 원격 최신 버전 조회 중", curItem)
+			}
+			DrawText(screen, curX, box.Y, box.X+box.W-curX, detail, theme.StatusBarDetail)
+		}
+		return
+	}
+
 	if vm.Busy || vm.Loading {
 		frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
 		busyText := vm.BusyMessage
 		if busyText == "" {
 			busyText = "데이터를 불러오는 중..."
 		}
-		msg = fmt.Sprintf(" %s %s", frame, busyText)
-		statusStyle = tcell.StyleDefault.Foreground(tcell.NewRGBColor(224, 175, 104)).Background(tcell.NewRGBColor(36, 40, 59)).Bold(true)
-	} else if vm.StatusMessage != "" {
+		curX := box.X
+		badge := fmt.Sprintf(" %s 작업중 ", frame)
+		badgeW := DisplayWidth(badge)
+		if badgeW < box.W {
+			DrawText(screen, curX, box.Y, badgeW, badge, theme.StatusBarBadge)
+			curX += badgeW
+		}
+		if box.W >= 80 && curX+12 < box.X+box.W {
+			pulse := " " + buildPulseBar(6, vm.SpinnerFrame)
+			pw := DisplayWidth(pulse)
+			DrawText(screen, curX, box.Y, pw, pulse, theme.StatusBarProgress)
+			curX += pw
+		}
+		if curX < box.X+box.W {
+			DrawText(screen, curX, box.Y, box.X+box.W-curX, " "+busyText, theme.StatusBarDetail)
+		}
+		return
+	}
+
+	statusStyle := theme.StatusBar
+	var msg string
+	if vm.StatusMessage != "" {
 		msg = " " + vm.StatusMessage
 		if vm.StatusIsError {
 			statusStyle = tcell.StyleDefault.Foreground(tcell.NewRGBColor(247, 118, 142)).Background(tcell.NewRGBColor(36, 40, 59)).Bold(true)
@@ -462,6 +600,52 @@ func renderStatusBar(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) {
 		msg = fmt.Sprintf(" ✅ 준비 완료 │ 설치 항목 %d개 · 카탈로그 %d개 · [Shift+←→/경계드래그] 패널 폭 조절", vm.InstalledTotal, vm.CatalogCount)
 	}
 	DrawText(screen, box.X, box.Y, box.W, msg, statusStyle)
+}
+
+func versionCheckPercent(vc VersionCheckProgressState) int {
+	if vc.Total <= 0 {
+		return -1
+	}
+	pct := vc.Completed * 100 / vc.Total
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func elapsedSeconds(startedAt, now time.Time) float64 {
+	if startedAt.IsZero() {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	sec := now.Sub(startedAt).Seconds()
+	if sec < 0 {
+		return 0
+	}
+	return sec
+}
+
+func buildPulseBar(width, spinnerFrame int) string {
+	if width < 4 {
+		width = 4
+	}
+	pos := spinnerFrame % width
+	var b strings.Builder
+	b.WriteByte('[')
+	for i := 0; i < width; i++ {
+		if i == pos || i == (pos+1)%width {
+			b.WriteRune('▓')
+		} else {
+			b.WriteRune('░')
+		}
+	}
+	b.WriteByte(']')
+	return b.String()
 }
 
 func renderFooter(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) {

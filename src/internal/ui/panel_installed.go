@@ -7,7 +7,7 @@ import (
 	"github.com/gdamore/tcell/v2"
 )
 
-func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, theme Theme) {
+func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, theme Theme) int {
 	left := layout.LeftPane
 	right := layout.RightPane
 
@@ -16,13 +16,32 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 		title += " [업데이트 가능만]"
 	}
 	leftBorder, rightBorder := paneBorders(vm, theme)
-	DrawBox(screen, left.X, left.Y, left.W, left.H, title, leftBorder, theme.SectionTitle)
-	DrawBox(screen, right.X, right.Y, right.W, right.H, "상세 정보 (Preview Pane)", rightBorder, theme.SectionTitle)
+	leftTitleStyle := theme.SectionTitle
+	rightTitle := "상세 정보 (Preview Pane)"
+	if vm.VersionCheck.Active {
+		frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+		elapsed := elapsedSeconds(vm.VersionCheck.StartedAt, vm.Now)
+		pct := versionCheckPercent(vm.VersionCheck)
+		if pct >= 0 {
+			title = fmt.Sprintf("%s Installed [원격 버전 조회 %d%% · %d/%d · %.1fs]", frame, pct, vm.VersionCheck.Completed, vm.VersionCheck.Total, elapsed)
+		} else {
+			title = fmt.Sprintf("%s Installed [원격 버전 조회 중 · %.1fs]", frame, elapsed)
+		}
+		if !vm.DraggingSplit {
+			leftBorder = theme.BadgeUpdate
+			rightBorder = theme.BorderActive
+		}
+		leftTitleStyle = theme.BadgeUpdate
+		rightTitle = "상세 정보 · 실시간 버전 조회 현황"
+	}
+	DrawBox(screen, left.X, left.Y, left.W, left.H, title, leftBorder, leftTitleStyle)
+	DrawBox(screen, right.X, right.Y, right.W, right.H, rightTitle, rightBorder, theme.SectionTitle)
 
 	innerX := left.X + 1
 	innerW := left.W - 2
+	listHeaderH := 2
 	if innerW < 4 || left.H < 4 {
-		return
+		return listHeaderH
 	}
 
 	// Filter bar inside left pane
@@ -38,10 +57,17 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 	FillRect(screen, innerX, left.Y+1, innerW, 1, fStyle)
 	DrawText(screen, innerX, left.Y+1, innerW, filterText, fStyle)
 
-	listTop := left.Y + 2
-	visibleRows := left.H - 3
+	// Inline 2-row live progress banner during active remote version checks.
+	if vm.VersionCheck.Active && left.H >= 8 && innerW >= 24 {
+		renderVersionCheckBanner(screen, innerX, left.Y+2, innerW, vm, theme)
+		listHeaderH = 4
+	}
+
+	listTop := left.Y + listHeaderH
+	visibleRows := left.H - listHeaderH - 1
 	if visibleRows < 1 {
-		return
+		renderInstalledPreview(screen, right, vm, theme)
+		return listHeaderH
 	}
 
 	if len(vm.InstalledItems) == 0 {
@@ -56,7 +82,7 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 			}
 			item := vm.InstalledItems[idx]
 			y := listTop + row
-			line := formatInstalledRowLine(item, innerW, baseVerW)
+			head, verCell := formatInstalledRowParts(item, innerW, baseVerW, vm.SpinnerFrame)
 
 			style := theme.RowNormal
 			if idx == vm.InstalledCursor {
@@ -67,11 +93,46 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 				style = theme.RowChecked
 			}
 			FillRect(screen, innerX, y, innerW, 1, style)
-			DrawText(screen, innerX, y, innerW, line, style)
+			if idx != vm.InstalledCursor && item.Status == "checking" {
+				headW := DisplayWidth(head)
+				DrawText(screen, innerX, y, minInt(headW, innerW), head, style)
+				if headW < innerW {
+					DrawText(screen, innerX+headW, y, innerW-headW, verCell, theme.BadgeChecking)
+				}
+			} else {
+				DrawText(screen, innerX, y, innerW, head+verCell, style)
+			}
 		}
 	}
 
 	renderInstalledPreview(screen, right, vm, theme)
+	return listHeaderH
+}
+
+func renderVersionCheckBanner(screen tcell.Screen, x, y, w int, vm *ViewModel, theme Theme) {
+	vc := vm.VersionCheck
+	frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+	elapsed := elapsedSeconds(vc.StartedAt, vm.Now)
+
+	// Row 1: Spinner + determinate progress bar + elapsed time
+	FillRect(screen, x, y, w, 1, theme.ProgressBannerBg)
+	prefix := fmt.Sprintf(" %s 원격 조회 ", frame)
+	prefixW := DisplayWidth(prefix)
+	DrawText(screen, x, y, minInt(prefixW, w), prefix, theme.ProgressBannerBg)
+	if prefixW < w {
+		barW := minInt(18, maxInt(6, w-prefixW-22))
+		barText := fmt.Sprintf("%s · %.1fs", BuildProgressBar(barW, vc.Completed, vc.Total, vm.SpinnerFrame), elapsed)
+		DrawText(screen, x+prefixW, y, w-prefixW, barText, theme.ProgressBannerBar)
+	}
+
+	// Row 2: Active target + live status counters
+	FillRect(screen, x, y+1, w, 1, theme.ProgressBannerSub)
+	curItem := strings.TrimSpace(vc.CurrentItem)
+	if curItem == "" {
+		curItem = "원격 저장소 조회 중..."
+	}
+	sub := fmt.Sprintf("   현재: %s │ ⬆%d · ✓%d · ?%d", curItem, vc.UpdatableCnt, vc.UpToDateCnt, vc.UnknownCnt)
+	DrawText(screen, x, y+1, w, sub, theme.ProgressBannerSub)
 }
 
 func computeInstalledBaseVerWidth(items []InstalledItem) int {
@@ -90,13 +151,14 @@ func computeInstalledBaseVerWidth(items []InstalledItem) int {
 	return baseW
 }
 
-func formatInstalledVersionBadge(item InstalledItem) string {
+func formatInstalledVersionBadge(item InstalledItem, spinnerFrame int) string {
 	verBadge := SanitizeText(item.Record.Version)
 	switch item.Status {
 	case "updatable":
 		verBadge = fmt.Sprintf("%s -> %s", verBadge, SanitizeText(item.RemoteVer))
 	case "checking":
-		verBadge = verBadge + " (확인중)"
+		frame := uiSpinnerFrames[spinnerFrame%len(uiSpinnerFrames)]
+		verBadge = fmt.Sprintf("%s %s 확인중", verBadge, frame)
 	case "unknown":
 		if item.FailReason != "" {
 			verBadge = fmt.Sprintf("%s (? %s)", verBadge, SanitizeText(item.FailReason))
@@ -105,7 +167,12 @@ func formatInstalledVersionBadge(item InstalledItem) string {
 	return verBadge
 }
 
-func formatInstalledRowLine(item InstalledItem, innerW, baseVerW int) string {
+func formatInstalledRowLine(item InstalledItem, innerW, baseVerW, spinnerFrame int) string {
+	head, verCell := formatInstalledRowParts(item, innerW, baseVerW, spinnerFrame)
+	return head + verCell
+}
+
+func formatInstalledRowParts(item InstalledItem, innerW, baseVerW, spinnerFrame int) (head, verCell string) {
 	mark := "[ ]"
 	if item.Checked {
 		mark = "[x]"
@@ -114,7 +181,7 @@ func formatInstalledRowLine(item InstalledItem, innerW, baseVerW int) string {
 	prefix := fmt.Sprintf(" %s %s ", mark, recType)
 	prefixW := DisplayWidth(prefix) // 13 cells
 
-	verBadge := formatInstalledVersionBadge(item)
+	verBadge := formatInstalledVersionBadge(item, spinnerFrame)
 	if item.Record.RecType == "ssh-key" && item.Status != "updatable" {
 		verBadge = TruncateDisplay(verBadge, baseVerW, "…")
 	}
@@ -149,11 +216,12 @@ func formatInstalledRowLine(item InstalledItem, innerW, baseVerW int) string {
 		needVerW = curVerW
 	}
 
-	verCell := verBadge
+	verCell = verBadge
 	if curVerW < needVerW {
 		verCell += strings.Repeat(" ", needVerW-curVerW)
 	}
-	return prefix + PadDisplay(item.Record.RecID, idW) + strings.Repeat(" ", gap) + verCell
+	head = prefix + PadDisplay(item.Record.RecID, idW) + strings.Repeat(" ", gap)
+	return head, verCell
 }
 
 func renderInstalledPreview(screen tcell.Screen, right Box, vm *ViewModel, theme Theme) {
@@ -204,6 +272,9 @@ func renderInstalledPreview(screen tcell.Screen, right Box, vm *ViewModel, theme
 		lines = append(lines, previewLine{fmt.Sprintf("SHA256 : %s", sha), theme.Muted})
 	}
 
+	frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+	elapsed := elapsedSeconds(vm.VersionCheck.StartedAt, vm.Now)
+
 	lines = append(lines, previewLine{"", theme.Base})
 	switch item.Status {
 	case "updatable":
@@ -211,11 +282,68 @@ func renderInstalledPreview(screen tcell.Screen, right Box, vm *ViewModel, theme
 	case "up-to-date":
 		lines = append(lines, previewLine{"Status : ✓ 최신 버전", theme.BadgeOK})
 	case "checking":
-		lines = append(lines, previewLine{"Status : ⋯ 원격 최신 버전 조회 중", theme.Muted})
+		statusTxt := fmt.Sprintf("Status : %s 원격 최신 버전 조회 중...", frame)
+		if vm.VersionCheck.Active && !vm.VersionCheck.StartedAt.IsZero() {
+			statusTxt = fmt.Sprintf("Status : %s 원격 최신 버전 조회 중... (%.1fs)", frame, elapsed)
+		}
+		lines = append(lines, previewLine{statusTxt, theme.BadgeUpdate})
 	case "unknown":
 		lines = append(lines, previewLine{fmt.Sprintf("Status : ? 확인 실패 (%s)", item.FailReason), theme.BadgeWarn})
 	default:
 		lines = append(lines, previewLine{"Status : 로컬 상태 로드됨 (r: 원격 확인)", theme.Muted})
+	}
+
+	// Render secaudit-style real-time version check progress & activity log while checking is active.
+	if vm.VersionCheck.Active {
+		vc := vm.VersionCheck
+		workers := vc.Workers
+		if workers <= 0 {
+			workers = 8
+		}
+		curItem := strings.TrimSpace(vc.CurrentItem)
+		if curItem == "" {
+			curItem = "원격 저장소 연결 확인 중..."
+		}
+		barW := minInt(24, maxInt(10, pw-18))
+		lines = append(lines,
+			previewLine{"", theme.Base},
+			previewLine{strings.Repeat("─", minInt(pw, 56)), theme.Muted},
+			previewLine{fmt.Sprintf("%s 원격 최신 버전 조회 진행 중 (%.1fs)", frame, elapsed), theme.BadgeUpdate},
+			previewLine{BuildProgressBar(barW, vc.Completed, vc.Total, vm.SpinnerFrame), theme.SectionTitle},
+			previewLine{fmt.Sprintf("현재 작업 : %s (%d workers 병렬)", curItem, workers), theme.RowNormal},
+			previewLine{fmt.Sprintf("진행 집계 : ⬆ 업데이트 가능 %d · ✓ 최신 %d · ? 실패 %d", vc.UpdatableCnt, vc.UpToDateCnt, vc.UnknownCnt), theme.BadgeChecking},
+			previewLine{"", theme.Base},
+			previewLine{fmt.Sprintf("실시간 조회 목록 (%d건 처리):", len(vc.Logs)), theme.SectionTitle},
+		)
+
+		availLogs := maxLines - len(lines)
+		if availLogs < 4 {
+			availLogs = 4
+		}
+		if len(vc.Logs) == 0 {
+			lines = append(lines, previewLine{fmt.Sprintf("  %s 원격 저장소 최신 버전 응답 대기 중...", frame), theme.BadgeChecking})
+		} else {
+			startLog := 0
+			if len(vc.Logs) > availLogs {
+				startLog = len(vc.Logs) - availLogs
+			}
+			for i := startLog; i < len(vc.Logs); i++ {
+				lg := vc.Logs[i]
+				st := theme.RowNormal
+				switch lg.Status {
+				case "updatable":
+					st = theme.BadgeUpdate
+				case "up-to-date":
+					st = theme.BadgeOK
+				case "unknown":
+					st = theme.BadgeWarn
+				}
+				lines = append(lines, previewLine{
+					text:  fmt.Sprintf("  %s %s %s", lg.Timestamp, lg.Icon, lg.Text),
+					style: st,
+				})
+			}
+		}
 	}
 
 	start := vm.PreviewScroll
