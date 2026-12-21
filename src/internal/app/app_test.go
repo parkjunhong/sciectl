@@ -377,3 +377,83 @@ func TestAppManualRefreshPopulatesVersionCheckProgressAndLogs(t *testing.T) {
 		t.Fatalf("App.Run returned error: %v", err)
 	}
 }
+
+func TestAppRemoveConfirmPurgeToggle(t *testing.T) {
+	application, sim, cleanup := setupTestApp(t)
+	defer cleanup()
+
+	home := application.cfg.HomeDir
+	dataDir := filepath.Join(home, ".purgedemo")
+	secretFile := filepath.Join(dataDir, "masterkey.pem")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secretFile, []byte("SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	toolDir := filepath.Join(application.cfg.RepoDir, "net/purgedemo")
+	if err := os.MkdirAll(toolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	toolScript := "#!/usr/bin/env bash\nreadonly SCRIPT_FILE_VERSION=\"2026.12.21.1\"\nif [[ \"$1\" == \"--purge\" ]]; then\n  rm -rf \"" + dataDir + "\"\n  exit 0\nfi\n"
+	if err := os.WriteFile(filepath.Join(toolDir, "purgedemo"), []byte(toolScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(toolDir, "purgedemo.purge"), []byte("PURGE_ARGS=--purge --yes\nPURGE_SUMMARY=~/.purgedemo (masterkey.pem)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.engine.InstallTool(context.Background(), "net/purgedemo", "local", true, true); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- application.Run(ctx)
+	}()
+
+	waitUntil(t, 2*time.Second, "installed item loaded", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return !application.state.loadingProgress.Active && len(application.state.allInstalled) == 1
+	})
+
+	// Open remove confirm modal -> toggle --purge ON with Space -> confirm with Enter
+	sim.InjectKey(tcell.KeyRune, 'd', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "remove confirm modal with toggle", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalConfirm && application.state.confirmModal.ToggleEnabled && !application.state.confirmModal.ToggleChecked
+	})
+
+	sim.InjectKey(tcell.KeyRune, ' ', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "purge toggle checked", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.confirmModal.ToggleChecked
+	})
+
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	waitUntil(t, 2*time.Second, "purge modal finished", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalProgress && !application.state.progressModal.Active
+	})
+
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("expected dataDir removed via TUI --purge toggle, err=%v", err)
+	}
+	application.state.mu.RLock()
+	remaining := len(application.state.allInstalled)
+	application.state.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 installed items after TUI purge removal, got %d", remaining)
+	}
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("App.Run returned error: %v", err)
+	}
+}

@@ -931,6 +931,7 @@ _sciectl_completion() {
       fi
       manage_opts+=("--target" "--local" "--remote" "--repo-dir" "--tui" "--no-tui" "--no-update" "--force-update" "--yes" "--dry-run" "--version" "--help")
       [[ "$subcmd" == "update" ]] && manage_opts+=("--force")
+      [[ "$subcmd" == "remove" ]] && manage_opts+=("--purge")
 
       case "$cur" in
         --catalog=*)

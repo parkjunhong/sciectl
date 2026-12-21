@@ -855,7 +855,9 @@ func (a *App) executePendingInModal(ctx context.Context) {
 	recs := append([]manifest.InstalledRecord(nil), a.state.pendingRecs...)
 	modal := a.state.txModal
 	latest := a.state.maint.LatestVersion
+	purgeData := a.state.confirmModal.ToggleEnabled && a.state.confirmModal.ToggleChecked
 	a.state.pendingKind = pendingNone
+	a.state.confirmModal = ui.ConfirmModalState{}
 	a.state.mu.Unlock()
 
 	// If sudo password is genuinely required (non-dry-run privileged step & sudo -n true fails),
@@ -878,6 +880,10 @@ func (a *App) executePendingInModal(ctx context.Context) {
 	a.state.activeExecCancel = execCancel
 	a.state.activeModal = ui.ModalProgress
 	a.state.busyMessage = title + " 진행 중..."
+	startLog := fmt.Sprintf("[%s] %s 시작", now.Format("15:04:05"), title)
+	if kind == pendingInstalledRemove && purgeData {
+		startLog = fmt.Sprintf("[%s] %s 시작 (--purge 데이터 삭제 포함)", now.Format("15:04:05"), title)
+	}
 	a.state.progressModal = ui.ProgressModalState{
 		Title:        title,
 		Active:       true,
@@ -885,7 +891,7 @@ func (a *App) executePendingInModal(ctx context.Context) {
 		CurrentLabel: "작업 준비 중...",
 		Completed:    0,
 		Total:        totalItems,
-		Logs:         []string{fmt.Sprintf("[%s] %s 시작", now.Format("15:04:05"), title)},
+		Logs:         []string{startLog},
 		AutoScroll:   true,
 	}
 	a.state.mu.Unlock()
@@ -947,7 +953,7 @@ func (a *App) executePendingInModal(ctx context.Context) {
 					break
 				}
 				a.setProgressStep(i, len(recs), fmt.Sprintf("[%d/%d] %s 제거 중...", i+1, len(recs), rec.RecID))
-				if err := execEng.RemoveRecords(execCtx, []manifest.InstalledRecord{rec}, modal.DryRun); err != nil && runErr == nil {
+				if err := execEng.RemoveRecordsWithOptions(execCtx, []manifest.InstalledRecord{rec}, tx.RemoveOptions{DryRun: modal.DryRun, Purge: purgeData}); err != nil && runErr == nil {
 					runErr = err
 				}
 				if !modal.DryRun {
