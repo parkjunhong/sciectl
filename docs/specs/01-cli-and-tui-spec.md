@@ -17,6 +17,7 @@
 
 - 단일 하이픈 단축 옵션(`-h`, `-v`, `-y` 등)은 모두 오류로 거부하며 이중 하이픈(`--*`) Long Option만 허용합니다.
 - 6개 서브커맨드: `install`, `update`, `remove`, `list`, `info`, `refresh` + `--rebuild` + 내부 전용 `__internal apply-shell-block`.
+- `remove` 서브커맨드 데이터 정리 옵션: `--purge` (도구 매니페스트에 `PURGE_SUPPORTED=true`가 기록된 경우 본체 삭제 전 `<bin> --purge --yes` 전처리 실행; 미지정 시 대화형으로 데이터 삭제 여부 추가 질문).
 - 필수 연동 계약:
   - `_SCIECTL_SELF_UPDATED=1` 환경변수 설정 시 자가 업데이트 1회 자동 생략.
   - `sciectl --version` 실행 시 종료 코드 `0` 및 출력에 `"sciectl"` 포함.
@@ -44,7 +45,7 @@
 
 ### 탭별 전용 단축키
 
-- **`[1] Installed`**: `Space`(체크 토글), `a`/`ㅁ`(전체 선택), `u`/`ㅕ`(업데이트), `d`/`ㅇ`(제거), `U`(업데이트 가능 항목만 필터), `t`/`ㅅ`(Scope 순환: all/local/global), `s`/`ㄴ`(정렬 전환: id/time).
+- **`[1] Installed`**: `Space`(체크 토글), `a`/`ㅁ`(전체 선택), `u`/`ㅕ`(업데이트), `d`/`ㅇ`(제거 확인 모달 — `--purge` 지원 도구가 포함된 경우 `[Space]`로 자체 생성 데이터 동반 삭제 토글), `U`(업데이트 가능 항목만 필터), `t`/`ㅅ`(Scope 순환: all/local/global), `s`/`ㄴ`(정렬 전환: id/time).
 - **`[2] Catalogs`**: `Space`(다중 선택), `a`/`ㅁ`(전체 선택), `Enter`/`i`(트랜잭션 설정 모달 → Transaction Summary 확인 모달 → Suspend/Resume 실행).
 - **`[3] Components`**: `f`/`ㄹ`(유형 필터 순환: all/tool/installer/command/ssh-key), `/`(퍼지 검색), `Space`(선택), `i`/`ㅑ`(설치).
 - **`[4] Maintenance`**: `Enter`(선택 작업 실행), `r`/`ㄱ`(Refresh + 컬러 Unified Diff), `p`/`ㅔ`(Rebuild Dry-Run), `b`/`ㅠ`(Rebuild 실행), `m`/`ㅡ`(Self-Update 확인/실행).

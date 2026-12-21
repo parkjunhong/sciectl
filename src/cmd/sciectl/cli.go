@@ -29,6 +29,7 @@ type Invocation struct {
 	ForceUpdate   bool
 	Yes           bool
 	Force         bool
+	Purge         bool
 	DryRun        bool
 	All           bool
 	NoDefaultOpts bool
@@ -73,6 +74,7 @@ var boolOptions = map[string]bool{
 	"--force-update":    true,
 	"--yes":             true,
 	"--force":           true,
+	"--purge":           true,
 	"--dry-run":         true,
 	"--all":             true,
 	"--no-default-opts": true,
@@ -232,6 +234,8 @@ func applyBoolOption(inv *Invocation, name string) {
 		inv.Yes = true
 	case "--force":
 		inv.Force = true
+	case "--purge":
+		inv.Purge = true
 	case "--dry-run":
 		inv.DryRun = true
 	case "--all":
@@ -284,6 +288,9 @@ func appendCSV(dst []string, raw string) []string {
 func validateSubcommandOptions(inv *Invocation) error {
 	if inv.Target != "" && inv.Target != "local" && inv.Target != "global" {
 		return fmt.Errorf("'--target' 옵션 값은 'local' 또는 'global'만 허용됩니다: '%s'", inv.Target)
+	}
+	if inv.Purge && inv.Subcommand != "remove" {
+		return fmt.Errorf("'--purge' 옵션은 'remove' 서브커맨드에서만 사용할 수 있습니다")
 	}
 	if inv.Subcommand == "list" {
 		if inv.OrderBy != "" && !inv.Installed {

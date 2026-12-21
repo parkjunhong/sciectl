@@ -362,6 +362,9 @@ func (e *Engine) installScriptTool(ctx context.Context, canonID, resolvedRef, ta
 	// Optional .post-install hook
 	tracked := e.runPostInstallHook(ctx, resolvedRef+".post-install", nil, canonID, targetCmd, targetScope, destBin)
 
+	// Optional .purge declaration (persisted in local .meta for offline removal & version-skew safety)
+	purgeSpec := e.FetchPurgeSpec(ctx, resolvedRef)
+
 	prevMeta := manifest.ParseMetaFile(filepath.Join(e.store.ToolsDir(targetScope), targetCmd+".meta"))
 	extraFiles := manifest.MergeTrackedItems(":", prevMeta["EXTRA_FILES"], strings.Join(tracked.Files, ":"))
 	extraDirs := manifest.MergeTrackedItems(":", prevMeta["EXTRA_DIRS"], strings.Join(tracked.Dirs, ":"))
@@ -380,6 +383,9 @@ func (e *Engine) installScriptTool(ctx context.Context, canonID, resolvedRef, ta
 		ExtraFiles:     extraFiles,
 		ExtraDirs:      extraDirs,
 		ShellBlocks:    shellBlocks,
+		PurgeSupported: purgeSpec.Supported,
+		PurgeArgs:      purgeSpec.Args,
+		PurgeSummary:   purgeSpec.Summary,
 	})
 }
 
@@ -513,6 +519,7 @@ func (e *Engine) installReleaseTool(ctx context.Context, canonID string, spec *r
 		}
 	}
 
+	purgeSpec := resolveReleasePurgeSpec(spec)
 	extraFiles := manifest.MergeTrackedItems(":", prevMeta["EXTRA_FILES"], strings.Join(tracked.Files, ":"))
 	extraDirs := manifest.MergeTrackedItems(":", prevMeta["EXTRA_DIRS"], strings.Join(tracked.Dirs, ":"))
 	shellBlocks := manifest.MergeTrackedItems(";", prevMeta["SHELL_BLOCKS"], strings.Join(tracked.ShellBlocks, ";"))
@@ -531,6 +538,9 @@ func (e *Engine) installReleaseTool(ctx context.Context, canonID string, spec *r
 		ExtraFiles:     extraFiles,
 		ExtraDirs:      extraDirs,
 		ShellBlocks:    shellBlocks,
+		PurgeSupported: purgeSpec.Supported,
+		PurgeArgs:      purgeSpec.Args,
+		PurgeSummary:   purgeSpec.Summary,
 	})
 }
 

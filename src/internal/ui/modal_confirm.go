@@ -14,7 +14,11 @@ func renderConfirmModal(screen tcell.Screen, screenW, screenH int, vm *ViewModel
 	if mw > screenW-4 {
 		mw = screenW - 4
 	}
-	mh := len(vm.ConfirmModal.Lines) + 6
+	extraRows := 0
+	if vm.ConfirmModal.ToggleEnabled {
+		extraRows = 3
+	}
+	mh := len(vm.ConfirmModal.Lines) + 6 + extraRows
 	if mh < 10 {
 		mh = 10
 	}
@@ -36,12 +40,32 @@ func renderConfirmModal(screen tcell.Screen, screenW, screenH int, vm *ViewModel
 
 	innerX := mx + 2
 	innerW := mw - 4
-	maxLines := mh - 4
+	maxLines := mh - 4 - extraRows
+	if maxLines < 1 {
+		maxLines = 1
+	}
 	for i := 0; i < maxLines && i < len(vm.ConfirmModal.Lines); i++ {
 		DrawText(screen, innerX, my+2+i, innerW, vm.ConfirmModal.Lines[i], theme.ModalBg)
 	}
 
 	footerY := my + mh - 2
+	if vm.ConfirmModal.ToggleEnabled {
+		mark := "[ ]"
+		st := theme.SectionTitle
+		if vm.ConfirmModal.ToggleChecked {
+			mark = "[x]"
+			st = theme.BadgeError
+		}
+		toggleY := footerY - 3
+		DrawText(screen, innerX, toggleY, innerW, strings.Repeat("─", innerW), theme.Border)
+		DrawText(screen, innerX, toggleY+1, innerW, fmt.Sprintf(" %s %s", mark, vm.ConfirmModal.ToggleLabel), st)
+		if vm.ConfirmModal.ToggleHint != "" {
+			DrawText(screen, innerX, toggleY+2, innerW, "     "+vm.ConfirmModal.ToggleHint, theme.Muted)
+		}
+		DrawText(screen, innerX, footerY, innerW, " [Space] 옵션 토글    [Enter / y] 실행 확정    [Esc / n] 취소", theme.BadgeUpdate)
+		return
+	}
+
 	DrawText(screen, innerX, footerY, innerW, " [Enter / y] 실행 확정    [Esc / n] 취소", theme.BadgeUpdate)
 }
 

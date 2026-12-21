@@ -14,6 +14,7 @@ import (
 	"github.com/parkjunhong/sciectl/src/internal/catalog"
 	"github.com/parkjunhong/sciectl/src/internal/config"
 	"github.com/parkjunhong/sciectl/src/internal/input"
+	"github.com/parkjunhong/sciectl/src/internal/manifest"
 	"github.com/parkjunhong/sciectl/src/internal/selfupdate"
 	"github.com/parkjunhong/sciectl/src/internal/tx"
 	"github.com/parkjunhong/sciectl/src/internal/ui"
@@ -564,10 +565,17 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 	if modal == ui.ModalConfirm {
 		kr := input.MapKey(ev)
 		switch kr.Action {
+		case input.ActionToggleSelect:
+			a.state.mu.Lock()
+			if a.state.confirmModal.ToggleEnabled {
+				a.state.confirmModal.ToggleChecked = !a.state.confirmModal.ToggleChecked
+			}
+			a.state.mu.Unlock()
 		case input.ActionCancel:
 			a.state.mu.Lock()
 			a.state.activeModal = ui.ModalNone
 			a.state.pendingKind = pendingNone
+			a.state.confirmModal = ui.ConfirmModalState{}
 			a.state.mu.Unlock()
 		case input.ActionConfirm:
 			a.executePendingInModal(ctx)
@@ -795,15 +803,34 @@ func (a *App) handleInstalledAction(ctx context.Context, action input.Action) {
 			a.setStatus("제거할 항목이 없습니다.")
 			return
 		}
-		lines := make([]string, 0, len(recs)+2)
+		purgeTargets := make([]manifest.InstalledRecord, 0)
+		lines := make([]string, 0, len(recs)+6)
 		lines = append(lines, fmt.Sprintf("다음 %d개 설치 항목과 연관 파일을 제거합니다:", len(recs)), "")
 		for _, r := range recs {
 			lines = append(lines, fmt.Sprintf(" - [%s] %s (%s, %s)", r.RecType, r.RecID, r.Scope, r.PrimaryPath))
+			if r.RecType == "tool" && r.PurgeSupported {
+				purgeTargets = append(purgeTargets, r)
+			}
+		}
+		cm := ui.ConfirmModalState{Title: "제거 최종 확인", Lines: lines}
+		if len(purgeTargets) > 0 {
+			cm.Lines = append(cm.Lines, "", "자체 생성 데이터 정리(--purge) 지원 도구:")
+			for _, r := range purgeTargets {
+				if r.PurgeSummary != "" {
+					cm.Lines = append(cm.Lines, fmt.Sprintf(" - %s: %s", r.RecID, r.PurgeSummary))
+				} else {
+					cm.Lines = append(cm.Lines, fmt.Sprintf(" - %s", r.RecID))
+				}
+			}
+			cm.ToggleEnabled = true
+			cm.ToggleChecked = false
+			cm.ToggleLabel = "도구 자체 생성 데이터/설정도 함께 삭제 (--purge)"
+			cm.ToggleHint = "체크 해제 시 바이너리만 제거하고 사용자 데이터는 보존됩니다."
 		}
 		a.state.mu.Lock()
 		a.state.pendingKind = pendingInstalledRemove
 		a.state.pendingRecs = recs
-		a.state.confirmModal = ui.ConfirmModalState{Title: "제거 최종 확인", Lines: lines}
+		a.state.confirmModal = cm
 		a.state.activeModal = ui.ModalConfirm
 		a.state.mu.Unlock()
 	}

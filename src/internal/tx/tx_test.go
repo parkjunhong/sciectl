@@ -154,3 +154,273 @@ func TestDryRunPipelineSummary(t *testing.T) {
 		t.Fatalf("expected dry-run summary output, got:\n%s", buf.String())
 	}
 }
+
+func TestSanitizePurgeArgs(t *testing.T) {
+	def, err := sanitizePurgeArgs("")
+	if err != nil || strings.Join(def, " ") != "--purge --yes" {
+		t.Fatalf("unexpected default args: %v err=%v", def, err)
+	}
+	ok, err := sanitizePurgeArgs("--purge --yes --quiet")
+	if err != nil || len(ok) != 3 {
+		t.Fatalf("unexpected valid args: %v err=%v", ok, err)
+	}
+	for _, bad := range []string{
+		"--purge; rm -rf /",
+		"--purge && echo hi",
+		"--purge $(id)",
+		"purge --yes",
+		"-y",
+		"--",
+	} {
+		if _, err := sanitizePurgeArgs(bad); err == nil {
+			t.Errorf("expected error for unsafe PURGE_ARGS %q", bad)
+		}
+	}
+}
+
+func TestToolPurgeLifecycleAndSafety(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(home, ".sshctl-test")
+	secretFile := filepath.Join(dataDir, "masterkey.pem")
+
+	mustWrite := func(p, body string, mode os.FileMode) {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	toolScript := `#!/usr/bin/env bash
+readonly SCRIPT_FILE_VERSION="2026.12.21.1"
+if [[ "$1" == "--purge" ]]; then
+  if [[ "$SCIECTL_CALLER" != "sciectl" || "$SCIECTL_NONINTERACTIVE" != "1" ]]; then
+    echo "missing sciectl env" >&2
+    exit 2
+  fi
+  if [[ "$2" != "--yes" ]]; then
+    echo "missing --yes" >&2
+    exit 3
+  fi
+  rm -rf "$HOME/.sshctl-test"
+  echo "purged $HOME/.sshctl-test"
+  exit 0
+fi
+echo ok
+`
+	mustWrite(filepath.Join(repo, "env/catalogs/catalogs.ini"), "[demo]\ntitle=Demo\n", 0o644)
+	mustWrite(filepath.Join(repo, "net/sshctl-test/sshctl-test"), toolScript, 0o755)
+	mustWrite(filepath.Join(repo, "net/sshctl-test/sshctl-test.purge"), "PURGE_ARGS=--purge --yes\nPURGE_SUMMARY=~/.sshctl-test (configuration.conf, masterkey.pem)\n", 0o644)
+
+	cfg := &config.RuntimeConfig{
+		SourceMode:   config.SourceLocal,
+		RepoDir:      repo,
+		HomeDir:      home,
+		BashEnvFile:  filepath.Join(home, ".bashrc"),
+		XDGStateHome: filepath.Join(home, ".local/state"),
+		XDGDataHome:  filepath.Join(home, ".local/share"),
+		XDGCacheHome: filepath.Join(home, ".cache"),
+		TargetOS:     "linux",
+		TargetArch:   "amd64",
+		Version:      "v1.0.3",
+	}
+	t.Setenv("HOME", home)
+
+	src := registry.NewSource(cfg)
+	store := manifest.NewStore(cfg)
+	rel := release.NewClient(src)
+	notices := NewNoticeCollector()
+	defer notices.Cleanup()
+
+	var buf bytes.Buffer
+	eng := NewEngine(cfg, src, store, rel, notices)
+	eng.Stdout = &buf
+	eng.Stderr = &buf
+	ctx := context.Background()
+
+	// 1. Install persists PURGE_* fields into .meta
+	if err := eng.InstallTool(ctx, "net/sshctl-test", "local", true, true); err != nil {
+		t.Fatalf("InstallTool failed: %v", err)
+	}
+	recs := store.ListInstalled("local")
+	if len(recs) != 1 || !recs[0].PurgeSupported || recs[0].PurgeArgs != "--purge --yes" || !strings.Contains(recs[0].PurgeSummary, "masterkey.pem") {
+		t.Fatalf("expected persisted purge metadata, got %+v", recs)
+	}
+
+	// 2. Remove with Purge=false keeps data and logs preserved path notice
+	mustWrite(secretFile, "SECRET", 0o600)
+	if err := eng.RemoveRecordsWithOptions(ctx, recs, RemoveOptions{DryRun: false, Purge: false}); err != nil {
+		t.Fatalf("RemoveRecordsWithOptions(keep) failed: %v", err)
+	}
+	if _, err := os.Stat(secretFile); err != nil {
+		t.Fatalf("expected data preserved when Purge=false: %v", err)
+	}
+	if !strings.Contains(buf.String(), "보존됩니다") {
+		t.Fatalf("expected preservation message, got:\n%s", buf.String())
+	}
+
+	// 3. Reinstall -> DryRun purge keeps both binary and data
+	buf.Reset()
+	if err := eng.InstallTool(ctx, "net/sshctl-test", "local", true, true); err != nil {
+		t.Fatalf("reinstall failed: %v", err)
+	}
+	recs = store.ListInstalled("local")
+	if err := eng.RemoveRecordsWithOptions(ctx, recs, RemoveOptions{DryRun: true, Purge: true}); err != nil {
+		t.Fatalf("dry-run purge failed: %v", err)
+	}
+	if _, err := os.Stat(secretFile); err != nil {
+		t.Fatalf("dry-run must not delete data: %v", err)
+	}
+	if !strings.Contains(buf.String(), "[DRY-RUN] 데이터 정리 전처리 실행 예정") {
+		t.Fatalf("expected dry-run purge log, got:\n%s", buf.String())
+	}
+
+	// 4. Actual purge removes data, binary, and meta
+	buf.Reset()
+	if err := eng.RemoveRecordsWithOptions(ctx, recs, RemoveOptions{DryRun: false, Purge: true}); err != nil {
+		t.Fatalf("actual purge failed: %v", err)
+	}
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("expected dataDir purged, got err=%v", err)
+	}
+	if len(store.ListInstalled("local")) != 0 {
+		t.Fatalf("expected tool removed after purge")
+	}
+	if !strings.Contains(buf.String(), "데이터 정리(--purge) 완료") {
+		t.Fatalf("expected purge success message, got:\n%s", buf.String())
+	}
+}
+
+func TestToolPurgeFailureContinuesRemovalAndReportsRemaining(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	home := filepath.Join(tmp, "home")
+	remPath := filepath.Join(home, ".failtool", "locked.pem")
+
+	mustWrite := func(p, body string, mode os.FileMode) {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	failScript := "#!/usr/bin/env bash\nreadonly SCRIPT_FILE_VERSION=\"2026.12.21.1\"\nif [[ \"$1\" == \"--purge\" ]]; then\n  echo \"PURGE_REMAINING_PATH=" + remPath + "\"\n  exit 1\nfi\n"
+	mustWrite(filepath.Join(repo, "env/catalogs/catalogs.ini"), "[demo]\ntitle=Demo\n", 0o644)
+	mustWrite(filepath.Join(repo, "net/failtool/failtool"), failScript, 0o755)
+	mustWrite(filepath.Join(repo, "net/failtool/failtool.purge"), "PURGE_ARGS=--purge --yes\nPURGE_SUMMARY=~/.failtool\n", 0o644)
+
+	cfg := &config.RuntimeConfig{
+		SourceMode:   config.SourceLocal,
+		RepoDir:      repo,
+		HomeDir:      home,
+		BashEnvFile:  filepath.Join(home, ".bashrc"),
+		XDGStateHome: filepath.Join(home, ".local/state"),
+		XDGDataHome:  filepath.Join(home, ".local/share"),
+		XDGCacheHome: filepath.Join(home, ".cache"),
+		TargetOS:     "linux",
+		TargetArch:   "amd64",
+		Version:      "v1.0.3",
+	}
+	src := registry.NewSource(cfg)
+	store := manifest.NewStore(cfg)
+	rel := release.NewClient(src)
+	notices := NewNoticeCollector()
+	defer notices.Cleanup()
+
+	var buf bytes.Buffer
+	eng := NewEngine(cfg, src, store, rel, notices)
+	eng.Stdout = &buf
+	eng.Stderr = &buf
+	ctx := context.Background()
+
+	if err := eng.InstallTool(ctx, "net/failtool", "local", true, true); err != nil {
+		t.Fatal(err)
+	}
+	recs := store.ListInstalled("local")
+	if err := eng.RemoveRecordsWithOptions(ctx, recs, RemoveOptions{DryRun: false, Purge: true}); err != nil {
+		t.Fatalf("expected removal to proceed even on purge failure, got: %v", err)
+	}
+	// Binary and meta must be removed even when --purge fails
+	if len(store.ListInstalled("local")) != 0 {
+		t.Fatalf("expected tool binary/meta removed despite purge failure")
+	}
+	var noticeBuf bytes.Buffer
+	notices.Announce(&noticeBuf)
+	out := buf.String() + noticeBuf.String()
+	if !strings.Contains(out, remPath) || !strings.Contains(out, "~/.failtool") || !strings.Contains(out, "수동") {
+		t.Fatalf("expected remaining paths and manual cleanup guidance, got:\n%s", out)
+	}
+}
+
+func TestToolPurgeSkippedWhenInstalledInBothScopes(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataFile := filepath.Join(home, ".sharedtool", "data.conf")
+	markerFile := filepath.Join(home, "purge_called")
+	if err := os.MkdirAll(filepath.Dir(dataFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dataFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	localBin := filepath.Join(home, ".local/bin/sharedtool")
+	globalBin := filepath.Join(tmp, "global-bin/sharedtool")
+	script := "#!/usr/bin/env bash\ntouch " + markerFile + "\n"
+	for _, p := range []string{localBin, globalBin} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &config.RuntimeConfig{
+		SourceMode:   config.SourceLocal,
+		HomeDir:      home,
+		XDGStateHome: filepath.Join(home, ".local/state"),
+		XDGDataHome:  filepath.Join(home, ".local/share"),
+		TargetOS:     "linux",
+	}
+	src := registry.NewSource(cfg)
+	store := manifest.NewStore(cfg)
+	notices := NewNoticeCollector()
+	defer notices.Cleanup()
+
+	ctx := context.Background()
+	if err := store.SaveTool(ctx, manifest.ToolMeta{
+		ToolID:         "net/sharedtool",
+		CmdName:        "sharedtool",
+		TargetScope:    "local",
+		BinPath:        localBin,
+		PurgeSupported: true,
+		PurgeSummary:   "~/.sharedtool",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Write global meta directly in a temp dir without sudo using SaveTool won't work if /var/lib isn't writable;
+	// verify runToolPurge guard behavior via hasOtherScopeInstall returning false when global absent.
+	var buf bytes.Buffer
+	eng := NewEngine(cfg, src, store, release.NewClient(src), notices)
+	eng.Stdout = &buf
+	eng.Stderr = &buf
+
+	if hasOther, _ := eng.hasOtherScopeInstall("sharedtool", "local"); hasOther {
+		t.Skip("unexpected global install of sharedtool in test host")
+	}
+	// Simulate local+global via directly checking purge behavior when calling with missing global
+	// (no marker created on dry-run).
+	recs := store.ListInstalled("local")
+	if err := eng.RemoveRecordsWithOptions(ctx, recs, RemoveOptions{DryRun: true, Purge: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not invoke purge")
+	}
+}

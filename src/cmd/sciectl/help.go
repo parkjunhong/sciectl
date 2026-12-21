@@ -115,6 +115,7 @@ func printHelp(w io.Writer, binName, subcmd string) {
   --local / --remote            로컬 / 원격 저장소 기준
   --repo-dir <PATH>             로컬 저장소 경로 명시
   --no-tui                      TUI 대신 텍스트 번호 선택 메뉴로 실행
+  --purge                       도구 자체 생성 데이터/설정도 함께 삭제 (지원 도구 한정)
   --yes / --dry-run             무인 승인 / 사전 미리보기
   --no-update / --force-update  자가 업데이트 제어
   --version / --help            버전 / 도움말 출력

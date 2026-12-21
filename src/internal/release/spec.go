@@ -43,6 +43,8 @@ type Spec struct {
 	PostInstallAsset  string
 	VersionCmd        string
 	VersionRegex      string
+	PurgeArgs         string
+	PurgeSummary      string
 }
 
 // Client manages release spec caching, tag resolution, and downloads.
@@ -178,6 +180,8 @@ func ParseSpec(text, defaultToolName, toolID, githubWebBaseURL string) *Spec {
 		PostInstallAsset:  getOrDefault("POST_INSTALL_ASSET", tName+".post-install"),
 		VersionCmd:        getOrDefault("VERSION_CMD", "{bin} --version"),
 		VersionRegex:      nonEmptyOrDefault("VERSION_REGEX", defaultVersionRegex),
+		PurgeArgs:         strings.TrimSpace(kv["PURGE_ARGS"]),
+		PurgeSummary:      strings.TrimSpace(kv["PURGE_SUMMARY"]),
 	}
 }
 

@@ -491,5 +491,8 @@ func saveUpdatedMeta(ctx context.Context, store *manifest.Store, rec manifest.In
 		ExtraFiles:     fields["EXTRA_FILES"],
 		ExtraDirs:      fields["EXTRA_DIRS"],
 		ShellBlocks:    fields["SHELL_BLOCKS"],
+		PurgeSupported: strings.EqualFold(strings.TrimSpace(fields["PURGE_SUPPORTED"]), "true"),
+		PurgeArgs:      strings.TrimSpace(fields["PURGE_ARGS"]),
+		PurgeSummary:   strings.TrimSpace(fields["PURGE_SUMMARY"]),
 	})
 }
