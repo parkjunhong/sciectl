@@ -36,6 +36,13 @@ func runRemoveCommand(ctx context.Context, eng *tx.Engine, inv *Invocation) erro
 		writeOutLine(" - [💡] 제거할 대상이 없습니다.")
 		return nil
 	}
+	purge := inv.Purge
+	purgeTargets := make([]manifest.InstalledRecord, 0)
+	for _, r := range targets {
+		if r.RecType == "tool" && r.PurgeSupported {
+			purgeTargets = append(purgeTargets, r)
+		}
+	}
 	if !inv.DryRun && !inv.Yes {
 		writeOutLine("")
 		writeOutLine(fmt.Sprintf("다음 %d개 항목을 제거합니다:", len(targets)))
@@ -46,8 +53,20 @@ func runRemoveCommand(ctx context.Context, eng *tx.Engine, inv *Invocation) erro
 			writeOutLine(" - 제거를 취소했습니다.")
 			return nil
 		}
+		if !purge && len(purgeTargets) > 0 {
+			writeOutLine("")
+			writeOutLine("다음 도구는 자체 생성한 데이터/설정 정리(--purge)를 지원합니다:")
+			for _, r := range purgeTargets {
+				if r.PurgeSummary != "" {
+					writeOutLine(fmt.Sprintf(" - %s: %s", r.RecID, r.PurgeSummary))
+				} else {
+					writeOutLine(fmt.Sprintf(" - %s", r.RecID))
+				}
+			}
+			purge = eng.PromptYesNo("도구가 생성한 데이터/설정도 함께 삭제(--purge)하시겠습니까? (y/N): ")
+		}
 	}
-	return eng.RemoveRecords(ctx, targets, inv.DryRun)
+	return eng.RemoveRecordsWithOptions(ctx, targets, tx.RemoveOptions{DryRun: inv.DryRun, Purge: purge})
 }
 
 func resolveManageTargets(ctx context.Context, eng *tx.Engine, inv *Invocation, mode string) ([]manifest.InstalledRecord, error) {

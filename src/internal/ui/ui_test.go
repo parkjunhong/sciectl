@@ -580,3 +580,42 @@ func TestComponentsAndCatalogsTabCountAndLoadingSpinner(t *testing.T) {
 		t.Fatalf("expected [3] Components (0) when idle and empty, got %q", tabEmpty)
 	}
 }
+
+func TestConfirmModalPurgeToggleRendering(t *testing.T) {
+	sim := tcell.NewSimulationScreen("UTF-8")
+	if err := sim.Init(); err != nil {
+		t.Fatalf("sim.Init failed: %v", err)
+	}
+	defer sim.Fini()
+
+	theme := DefaultTheme()
+	sim.SetSize(111, 48)
+	vm := &ViewModel{
+		Version:     "v1.0.3",
+		Hostname:    "ubuntu",
+		Now:         time.Now(),
+		SplitRatio:  0.52,
+		ActiveTab:   TabInstalled,
+		ActiveModal: ModalConfirm,
+		ConfirmModal: ConfirmModalState{
+			Title:         "제거 최종 확인",
+			Lines:         []string{"다음 1개 설치 항목을 제거합니다:", "", " - [tool] net/sshctl (local, /home/u/.local/bin/sshctl)"},
+			ToggleEnabled: true,
+			ToggleChecked: true,
+			ToggleLabel:   "도구 자체 생성 데이터/설정도 함께 삭제 (--purge)",
+			ToggleHint:    "체크 해제 시 바이너리만 제거하고 사용자 데이터는 보존됩니다.",
+		},
+	}
+	Render(sim, vm, theme)
+	var dump strings.Builder
+	for r := 0; r < 48; r++ {
+		dump.WriteString(readRowText(sim, r))
+		dump.WriteByte('\n')
+	}
+	text := dump.String()
+	for _, want := range []string{"[x] 도구 자체 생성 데이터/설정도 함께 삭제 (--purge)", "[Space] 옵션 토글"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected %q in confirm modal, got:\n%s", want, text)
+		}
+	}
+}

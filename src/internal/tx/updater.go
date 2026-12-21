@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -298,19 +299,31 @@ func (e *Engine) updateSSHKey(ctx context.Context, rec manifest.InstalledRecord,
 	e.printf(" - [🔑] '%s' SSH 공개키를 최신 내용으로 업데이트했습니다.\n", rec.RecID)
 }
 
+// RemoveOptions controls tool removal behavior.
+type RemoveOptions struct {
+	DryRun bool
+	Purge  bool
+}
+
 // RemoveRecords safely uninstalls selected tools (including tracked companions & shell blocks) and SSH keys.
 func (e *Engine) RemoveRecords(ctx context.Context, records []manifest.InstalledRecord, dryRun bool) error {
+	return e.RemoveRecordsWithOptions(ctx, records, RemoveOptions{DryRun: dryRun})
+}
+
+// RemoveRecordsWithOptions uninstalls selected records, optionally invoking each tool's --purge pre-remove hook.
+func (e *Engine) RemoveRecordsWithOptions(ctx context.Context, records []manifest.InstalledRecord, opts RemoveOptions) error {
 	for _, rec := range records {
 		if rec.RecType == "tool" {
-			e.removeToolByMeta(ctx, rec.MetaFile, dryRun)
+			e.removeToolByMeta(ctx, rec.MetaFile, opts)
 		} else if rec.RecType == "ssh-key" {
-			e.removeSSHKey(ctx, rec, dryRun)
+			e.removeSSHKey(ctx, rec, opts.DryRun)
 		}
 	}
 	return nil
 }
 
-func (e *Engine) removeToolByMeta(ctx context.Context, metaFile string, dryRun bool) {
+func (e *Engine) removeToolByMeta(ctx context.Context, metaFile string, opts RemoveOptions) {
+	dryRun := opts.DryRun
 	fields := manifest.ParseMetaFile(metaFile)
 	cmdName := fields["CMD_NAME"]
 	scope := fields["TARGET_SCOPE"]
@@ -325,6 +338,23 @@ func (e *Engine) removeToolByMeta(ctx context.Context, metaFile string, dryRun b
 	shellBlocks := splitNonEmpty(fields["SHELL_BLOCKS"], ";")
 
 	e.printf("\n🗑️  도구 제거: %s (%s)\n", cmdName, scope)
+
+	purgeSupported := strings.EqualFold(strings.TrimSpace(fields["PURGE_SUPPORTED"]), "true")
+	purgeSummary := strings.TrimSpace(fields["PURGE_SUMMARY"])
+	if opts.Purge && purgeSupported {
+		e.runToolPurge(ctx, fields, cmdName, scope, binPath, dryRun)
+	} else if !opts.Purge && purgeSupported && !dryRun {
+		if purgeSummary != "" {
+			msg := fmt.Sprintf("'%s' 도구가 생성한 데이터는 보존됩니다 (수동 삭제 대상: %s).", cmdName, purgeSummary)
+			e.printf(" - [💡] %s\n", msg)
+			if e.notices != nil {
+				e.notices.Add(" - [remove] [💡] "+msg, true)
+			}
+		} else {
+			e.printf(" - [💡] '%s' 도구가 생성한 데이터는 보존됩니다 (--purge 미지정).\n", cmdName)
+		}
+	}
+
 	removeFile := func(label, p string) {
 		if p == "" {
 			return

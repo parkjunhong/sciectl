@@ -156,8 +156,12 @@ type TxModalState struct {
 
 // ConfirmModalState holds the Transaction Summary confirmation modal data.
 type ConfirmModalState struct {
-	Title string
-	Lines []string
+	Title         string
+	Lines         []string
+	ToggleEnabled bool
+	ToggleChecked bool
+	ToggleLabel   string
+	ToggleHint    string
 }
 
 // ViewModel is the read-only snapshot rendered by ui.Render without mutating application state.

@@ -68,7 +68,21 @@ func TestParseCLIValidationRules(t *testing.T) {
 	if _, err := ParseCLI([]string{"info"}, false); err == nil {
 		t.Fatalf("expected error for info without targets")
 	}
-	inv, err := ParseCLI([]string{"--version"}, false)
+	inv, err := ParseCLI([]string{"remove", "--tool", "net/sshctl", "--purge", "--yes"}, true)
+	if err != nil || inv.Mode != ModeCLI || inv.Subcommand != "remove" || !inv.Purge || !inv.Yes {
+		t.Fatalf("expected CLI remove --purge --yes, got %+v err=%v", inv, err)
+	}
+	for _, bad := range [][]string{
+		{"install", "--purge"},
+		{"update", "--purge"},
+		{"list", "--purge"},
+		{"--purge"},
+	} {
+		if _, err := ParseCLI(bad, false); err == nil {
+			t.Errorf("expected error for --purge with %v", bad)
+		}
+	}
+	inv, err = ParseCLI([]string{"--version"}, false)
 	if err != nil || !inv.ShowVersion {
 		t.Fatalf("expected ShowVersion=true, got %+v err=%v", inv, err)
 	}

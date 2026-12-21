@@ -19,18 +19,21 @@ import (
 
 // InstalledRecord mirrors sciectl's installed tool or SSH key manifest summary.
 type InstalledRecord struct {
-	RecType     string // "tool" | "ssh-key"
-	RecID       string
-	Name        string
-	Scope       string // "local" | "global" | "user"
-	Version     string
-	PrimaryPath string
-	MetaFile    string
-	UpdatedAt   string
-	KeyBody     string
-	SourceType  string // "script" | "release"
-	SourceRepo  string
-	BinSHA256   string
+	RecType        string // "tool" | "ssh-key"
+	RecID          string
+	Name           string
+	Scope          string // "local" | "global" | "user"
+	Version        string
+	PrimaryPath    string
+	MetaFile       string
+	UpdatedAt      string
+	KeyBody        string
+	SourceType     string // "script" | "release"
+	SourceRepo     string
+	BinSHA256      string
+	PurgeSupported bool
+	PurgeArgs      string
+	PurgeSummary   string
 }
 
 // ToolMeta represents the fields persisted in <cmd>.meta.
@@ -48,6 +51,9 @@ type ToolMeta struct {
 	ExtraFiles     string
 	ExtraDirs      string
 	ShellBlocks    string
+	PurgeSupported bool
+	PurgeArgs      string
+	PurgeSummary   string
 	InstalledAt    string
 	UpdatedAt      string
 }
@@ -161,6 +167,11 @@ func (s *Store) SaveTool(ctx context.Context, meta ToolMeta) error {
 		effBinSHA = prev["BIN_SHA256"]
 	}
 
+	purgeSupportedStr := "false"
+	if meta.PurgeSupported {
+		purgeSupportedStr = "true"
+	}
+
 	lines := []string{
 		"TOOL_ID=" + meta.ToolID,
 		"CMD_NAME=" + meta.CmdName,
@@ -175,6 +186,9 @@ func (s *Store) SaveTool(ctx context.Context, meta ToolMeta) error {
 		"EXTRA_FILES=" + meta.ExtraFiles,
 		"EXTRA_DIRS=" + meta.ExtraDirs,
 		"SHELL_BLOCKS=" + meta.ShellBlocks,
+		"PURGE_SUPPORTED=" + purgeSupportedStr,
+		"PURGE_ARGS=" + meta.PurgeArgs,
+		"PURGE_SUMMARY=" + meta.PurgeSummary,
 		"INSTALLED_AT=" + installedAt,
 		"UPDATED_AT=" + now,
 		"",
@@ -394,17 +408,20 @@ func (s *Store) ListInstalled(filterScope string) []InstalledRecord {
 				srcType = "script"
 			}
 			records = append(records, InstalledRecord{
-				RecType:     "tool",
-				RecID:       fields["TOOL_ID"],
-				Name:        fields["CMD_NAME"],
-				Scope:       scope,
-				Version:     ver,
-				PrimaryPath: bpath,
-				MetaFile:    mf,
-				UpdatedAt:   updated,
-				SourceType:  srcType,
-				SourceRepo:  fields["SOURCE_REPO"],
-				BinSHA256:   fields["BIN_SHA256"],
+				RecType:        "tool",
+				RecID:          fields["TOOL_ID"],
+				Name:           fields["CMD_NAME"],
+				Scope:          scope,
+				Version:        ver,
+				PrimaryPath:    bpath,
+				MetaFile:       mf,
+				UpdatedAt:      updated,
+				SourceType:     srcType,
+				SourceRepo:     fields["SOURCE_REPO"],
+				BinSHA256:      fields["BIN_SHA256"],
+				PurgeSupported: strings.EqualFold(strings.TrimSpace(fields["PURGE_SUPPORTED"]), "true"),
+				PurgeArgs:      strings.TrimSpace(fields["PURGE_ARGS"]),
+				PurgeSummary:   strings.TrimSpace(fields["PURGE_SUMMARY"]),
 			})
 		}
 	}
