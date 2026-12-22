@@ -148,14 +148,16 @@ func TestRemoteDiscoveryETagAndInMemoryCache(t *testing.T) {
 			return
 		}
 		w.Header().Set("ETag", `"tree-v1"`)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"tree": []map[string]string{
 				{"path": "docker/dockmon/dockmon.release", "type": "blob"},
 				{"path": "git/git-commit/git-commit", "type": "blob"},
 				{"path": "env/installers/install-htop/install-htop", "type": "blob"},
 				{"path": "env/keys/ymtech-internal/ymtech-internal.pub", "type": "blob"},
 			},
-		})
+		}); err != nil {
+			t.Errorf("encode tree response: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -270,8 +272,12 @@ func TestRemoteDiscoveryFallbackChain(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.WriteFile(filepath.Join(dir, "canonical_tools.txt"), []byte("git/git-commit sys/vim-cli\n"), 0o644)
-		_ = os.WriteFile(filepath.Join(dir, "canonical_installers.txt"), []byte("install-htop\n"), 0o644)
+		if err := os.WriteFile(filepath.Join(dir, "canonical_tools.txt"), []byte("git/git-commit sys/vim-cli\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "canonical_installers.txt"), []byte("install-htop\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
 		src := NewSource(&config.RuntimeConfig{
 			SourceMode:     config.SourceRemote,
@@ -339,11 +345,13 @@ func TestRemoteDiscoveryTransientRetry(t *testing.T) {
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"tree": []map[string]string{
 				{"path": "git/git-commit/git-commit", "type": "blob"},
 			},
-		})
+		}); err != nil {
+			t.Errorf("encode tree response: %v", err)
+		}
 	}))
 	defer srv.Close()
 
