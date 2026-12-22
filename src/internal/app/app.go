@@ -40,9 +40,14 @@ type App struct {
 	state       *State
 	theme       ui.Theme
 	screen      tcell.Screen
+	imeGuard    *input.IMEGuard
 	lastLayout  ui.Layout
 	redrawCh    chan struct{}
 	wg          sync.WaitGroup
+
+	// Optional test hooks overriding real sudo checks/authentication.
+	sudoCheckFn func(ctx context.Context) bool
+	sudoAuthFn  func(ctx context.Context, password []byte) error
 }
 
 // New constructs a new TUI App instance.
@@ -53,6 +58,10 @@ func New(cfg *config.RuntimeConfig, eng *tx.Engine, updater *selfupdate.Updater,
 	if opts.Stdout == nil {
 		opts.Stdout = os.Stdout
 	}
+	var guard *input.IMEGuard
+	if opts.Screen == nil && cfg != nil {
+		guard = input.NewIMEGuard(cfg.TargetOS)
+	}
 	return &App{
 		cfg:         cfg,
 		engine:      eng,
@@ -60,6 +69,7 @@ func New(cfg *config.RuntimeConfig, eng *tx.Engine, updater *selfupdate.Updater,
 		opts:        opts,
 		state:       newState(cfg, opts.InitialTab),
 		theme:       ui.DefaultTheme(),
+		imeGuard:    guard,
 		redrawCh:    make(chan struct{}, 1),
 	}
 }
@@ -94,6 +104,11 @@ func (a *App) Run(parentCtx context.Context) error {
 	screen.SetStyle(a.theme.Base)
 	screen.EnableMouse()
 	screen.Clear()
+
+	if a.imeGuard != nil {
+		a.imeGuard.ForceASCII()
+		defer a.imeGuard.Restore()
+	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -139,7 +154,7 @@ func (a *App) Run(parentCtx context.Context) error {
 			needDraw := false
 			a.state.mu.Lock()
 			a.state.now = now
-			if a.state.loadingCount > 0 || a.state.loadingProgress.Active || a.state.progressModal.Active || a.state.versionCheck.Active {
+			if a.state.loadingCount > 0 || a.state.loadingProgress.Active || a.state.progressModal.Active || a.state.versionCheck.Active || a.state.sudoModal.Verifying {
 				a.state.spinnerFrame++
 				needDraw = true
 			}
@@ -363,6 +378,9 @@ func (a *App) handleKey(ctx context.Context, ev *tcell.EventKey) bool {
 	case input.ActionScrollPreviewDown:
 		a.scrollPreview(3)
 	case input.ActionSearchStart:
+		if a.imeGuard != nil {
+			a.imeGuard.Restore()
+		}
 		a.state.mu.Lock()
 		a.state.searchActive = true
 		a.state.mu.Unlock()
@@ -384,10 +402,16 @@ func (a *App) handleSearchKey(ctx context.Context, ev *tcell.EventKey) bool {
 		a.state.searchActive = false
 		a.state.searchQuery = ""
 		a.state.mu.Unlock()
+		if a.imeGuard != nil {
+			a.imeGuard.ForceASCII()
+		}
 	case tcell.KeyEnter:
 		a.state.mu.Lock()
 		a.state.searchActive = false
 		a.state.mu.Unlock()
+		if a.imeGuard != nil {
+			a.imeGuard.ForceASCII()
+		}
 		a.onCursorChanged(ctx)
 	case tcell.KeyBackspace, tcell.KeyBackspace2:
 		a.state.mu.Lock()
@@ -493,6 +517,9 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 				a.state.mu.Lock()
 				a.state.txModal.EditingUser = false
 				a.state.mu.Unlock()
+				if a.imeGuard != nil {
+					a.imeGuard.ForceASCII()
+				}
 			case tcell.KeyBackspace, tcell.KeyBackspace2:
 				a.state.mu.Lock()
 				runes := []rune(a.state.txModal.TargetUser)
@@ -540,6 +567,9 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 				}
 			case row == 9:
 				a.state.txModal.EditingUser = true
+				if a.imeGuard != nil {
+					a.imeGuard.Restore()
+				}
 			case row == 10:
 				a.state.txModal.DryRun = !a.state.txModal.DryRun
 			case row == 11:
@@ -557,6 +587,36 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 			} else {
 				a.state.activeModal = ui.ModalNone
 			}
+			a.state.mu.Unlock()
+		}
+		return false
+	}
+
+	if modal == ui.ModalSudoPrompt {
+		a.state.mu.RLock()
+		verifying := a.state.sudoModal.Verifying
+		a.state.mu.RUnlock()
+
+		if ev.Key() == tcell.KeyEscape {
+			a.cancelSudoPrompt()
+			return false
+		}
+		if verifying {
+			return false
+		}
+		switch ev.Key() {
+		case tcell.KeyEnter:
+			a.submitSudoPassword(ctx)
+		case tcell.KeyBackspace, tcell.KeyBackspace2:
+			a.state.mu.Lock()
+			if n := len(a.state.sudoPassword); n > 0 {
+				a.state.sudoPassword[n-1] = 0
+				a.state.sudoPassword = a.state.sudoPassword[:n-1]
+			}
+			a.state.mu.Unlock()
+		case tcell.KeyRune:
+			a.state.mu.Lock()
+			a.state.sudoPassword = append(a.state.sudoPassword, ev.Rune())
 			a.state.mu.Unlock()
 		}
 		return false

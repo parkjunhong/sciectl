@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -578,6 +579,194 @@ func TestAppComponentFallbackWarningPreserved(t *testing.T) {
 		defer application.state.mu.RUnlock()
 		return application.state.loadingCount == 0 && application.state.statusIsWarn
 	})
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("App.Run returned error: %v", err)
+	}
+}
+
+func TestAppSudoPromptModalRetrySuccessAndCancel(t *testing.T) {
+	application, sim, cleanup := setupTestApp(t)
+	defer cleanup()
+
+	var authCalls atomic.Int32
+	var receivedPW string
+	application.sudoCheckFn = func(context.Context) bool { return true }
+	application.sudoAuthFn = func(_ context.Context, pw []byte) error {
+		receivedPW = strings.TrimSuffix(string(pw), "\n")
+		if authCalls.Add(1) == 1 {
+			return errors.New("비밀번호가 올바르지 않습니다")
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- application.Run(ctx)
+	}()
+
+	waitUntil(t, 2*time.Second, "initial load completes", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return !application.state.loadingProgress.Active
+	})
+
+	// Open Components tab -> install utils/demo-cli with global scope to trigger sudo check
+	sim.InjectKey(tcell.KeyRune, '3', tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+	application.state.mu.Lock()
+	application.state.txModal.TargetScope = "global"
+	application.state.mu.Unlock()
+
+	sim.InjectKey(tcell.KeyRune, 'i', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "confirm modal open", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalConfirm
+	})
+
+	// Confirm -> should open ModalSudoPrompt (NOT suspend screen)
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	waitUntil(t, 1*time.Second, "sudo prompt modal open", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalSudoPrompt
+	})
+
+	// Empty Enter should show validation error without calling sudoAuthFn
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	waitUntil(t, 1*time.Second, "empty password warning", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.sudoModal.ErrMessage != ""
+	})
+	if authCalls.Load() != 0 {
+		t.Fatalf("expected 0 sudoAuthFn calls on empty password, got %d", authCalls.Load())
+	}
+
+	// Type wrong password "bad!" then backspace -> "bad", submit -> fails & stays in ModalSudoPrompt
+	for _, r := range "bad!" {
+		sim.InjectKey(tcell.KeyRune, r, tcell.ModNone)
+	}
+	sim.InjectKey(tcell.KeyBackspace2, 0, tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+	application.state.mu.RLock()
+	pwLen := len(application.state.sudoPassword)
+	application.state.mu.RUnlock()
+	if pwLen != 3 {
+		t.Fatalf("expected masked length 3 after backspace, got %d", pwLen)
+	}
+
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	waitUntil(t, 1*time.Second, "first auth failure", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return authCalls.Load() == 1 && !application.state.sudoModal.Verifying && application.state.sudoModal.ErrMessage != ""
+	})
+	if receivedPW != "bad" {
+		t.Fatalf("expected received password 'bad', got %q", receivedPW)
+	}
+
+	// Switch pending job to local scope before retry so install succeeds in temp dir after sudo auth succeeds
+	application.state.mu.Lock()
+	application.state.txModal.TargetScope = "local"
+	application.state.mu.Unlock()
+
+	for _, r := range "secret" {
+		sim.InjectKey(tcell.KeyRune, r, tcell.ModNone)
+	}
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	waitUntil(t, 2*time.Second, "transitions to ModalProgress after sudo auth", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalProgress && !application.state.progressModal.Active
+	})
+	if authCalls.Load() != 2 || receivedPW != "secret" {
+		t.Fatalf("expected 2nd auth with 'secret', got calls=%d pw=%q", authCalls.Load(), receivedPW)
+	}
+
+	// Close progress modal, verify isEffectiveDryRun does not leak DryRun onto rebuild apply
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+	if isEffectiveDryRun(pendingRebuildApply, true) {
+		t.Fatalf("expected isEffectiveDryRun(pendingRebuildApply, true) == false")
+	}
+
+	// Test Esc cancels ModalSudoPrompt and clears password/pendingKind
+	application.state.mu.Lock()
+	application.state.activeModal = ui.ModalSudoPrompt
+	application.state.pendingKind = pendingRebuildApply
+	application.state.sudoPassword = []rune("temp")
+	application.state.mu.Unlock()
+
+	sim.InjectKey(tcell.KeyEscape, 0, tcell.ModNone)
+	waitUntil(t, 1*time.Second, "sudo prompt cancelled", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalNone &&
+			application.state.pendingKind == pendingNone &&
+			len(application.state.sudoPassword) == 0
+	})
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("App.Run returned error: %v", err)
+	}
+}
+
+func TestAppSudoPromptSkippedWhenCached(t *testing.T) {
+	application, sim, cleanup := setupTestApp(t)
+	defer cleanup()
+
+	var checkCalled atomic.Bool
+	application.sudoCheckFn = func(context.Context) bool {
+		checkCalled.Store(true)
+		return false // simulates sudo -n true succeeding (cached credential reused)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- application.Run(ctx)
+	}()
+
+	waitUntil(t, 2*time.Second, "initial load completes", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return !application.state.loadingProgress.Active
+	})
+
+	sim.InjectKey(tcell.KeyRune, '3', tcell.ModNone)
+	time.Sleep(30 * time.Millisecond)
+	application.state.mu.Lock()
+	application.state.txModal.TargetScope = "global"
+	application.state.txModal.DryRun = false
+	application.state.mu.Unlock()
+
+	sim.InjectKey(tcell.KeyRune, 'i', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "confirm modal open", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalConfirm
+	})
+
+	application.state.mu.Lock()
+	application.state.pendingPlan = nil
+	application.state.mu.Unlock()
+
+	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	waitUntil(t, 2*time.Second, "modal progress opens without sudo prompt", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalProgress && !application.state.progressModal.Active
+	})
+	if !checkCalled.Load() {
+		t.Fatalf("expected sudoCheckFn to be called for global scope")
+	}
 
 	cancel()
 	if err := <-doneCh; err != nil {

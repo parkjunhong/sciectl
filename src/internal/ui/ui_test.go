@@ -619,3 +619,90 @@ func TestConfirmModalPurgeToggleRendering(t *testing.T) {
 		}
 	}
 }
+
+func TestSudoPromptModalAndProgressWarningRendering(t *testing.T) {
+	sim := tcell.NewSimulationScreen("UTF-8")
+	if err := sim.Init(); err != nil {
+		t.Fatalf("sim.Init failed: %v", err)
+	}
+	defer sim.Fini()
+
+	theme := DefaultTheme()
+	sim.SetSize(100, 30)
+
+	// 1. Sudo prompt modal renders job title, masked stars, and error message
+	vmSudo := &ViewModel{
+		Version:     "v1.1.1",
+		Hostname:    "ubuntu",
+		Now:         time.Now(),
+		SplitRatio:  0.52,
+		ActiveTab:   TabMaintenance,
+		ActiveModal: ModalSudoPrompt,
+		SudoModal: SudoModalState{
+			JobTitle:     "환경 보정 체인 (--rebuild)",
+			MaskedLength: 6,
+			ErrMessage:   "비밀번호가 올바르지 않습니다",
+		},
+	}
+	Render(sim, vmSudo, theme)
+	var dump strings.Builder
+	for r := 0; r < 30; r++ {
+		dump.WriteString(readRowText(sim, r))
+		dump.WriteByte('\n')
+	}
+	text := dump.String()
+	for _, want := range []string{"관리자(sudo) 권한 인증", "환경 보정 체인 (--rebuild)", "Password : ******_", "비밀번호가 올바르지 않습니다"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected %q in sudo prompt modal, got:\n%s", want, text)
+		}
+	}
+
+	// 2. Verifying state shows spinner
+	vmSudo.SudoModal.Verifying = true
+	vmSudo.SudoModal.ErrMessage = ""
+	vmSudo.SpinnerFrame = 1
+	Render(sim, vmSudo, theme)
+	dump.Reset()
+	for r := 0; r < 30; r++ {
+		dump.WriteString(readRowText(sim, r))
+		dump.WriteByte('\n')
+	}
+	if !strings.Contains(dump.String(), "sudo 인증 확인 중...") {
+		t.Fatalf("expected verifying spinner in sudo prompt modal, got:\n%s", dump.String())
+	}
+
+	// 3. Progress modal with WarningCount > 0 shows warning badge rather than plain success
+	vmWarn := &ViewModel{
+		Version:     "v1.1.1",
+		Hostname:    "ubuntu",
+		Now:         time.Now(),
+		SplitRatio:  0.52,
+		ActiveTab:   TabMaintenance,
+		ActiveModal: ModalProgress,
+		ProgressModal: ProgressModalState{
+			Title:        "환경 보정 체인 (--rebuild)",
+			Active:       false,
+			Success:      true,
+			WarningCount: 2,
+			StartedAt:    time.Now().Add(-2 * time.Second),
+			FinishedAt:   time.Now(),
+			Completed:    3,
+			Total:        3,
+			CurrentLabel: "경고 2건과 함께 완료되었습니다.",
+			Logs:         []string{"[⚠️] 전역 completion 파일 삭제 실패"},
+		},
+	}
+	Render(sim, vmWarn, theme)
+	dump.Reset()
+	for r := 0; r < 30; r++ {
+		dump.WriteString(readRowText(sim, r))
+		dump.WriteByte('\n')
+	}
+	warnText := dump.String()
+	if !strings.Contains(warnText, "완료 (경고 2건") {
+		t.Fatalf("expected warning completion title in progress modal, got:\n%s", warnText)
+	}
+	if strings.Contains(warnText, "✅ 환경 보정 체인") {
+		t.Fatalf("did not expect plain green checkmark when WarningCount > 0:\n%s", warnText)
+	}
+}

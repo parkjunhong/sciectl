@@ -87,3 +87,66 @@ func TestRebuildLocalBinMigrationDryRunAndApply(t *testing.T) {
 		t.Fatalf("expected old bin removed")
 	}
 }
+
+func TestRebuildProgressCallbacksWarningsAndNonInteractiveSudo(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(filepath.Join(repo, "env/catalogs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.RuntimeConfig{
+		BinaryName:   "sciectl",
+		SourceMode:   config.SourceLocal,
+		RepoDir:      repo,
+		HomeDir:      home,
+		BashEnvFile:  filepath.Join(home, ".bashrc"),
+		XDGStateHome: filepath.Join(home, ".local/state"),
+		XDGDataHome:  filepath.Join(home, ".local/share"),
+		TargetOS:     "linux",
+	}
+	src := registry.NewSource(cfg)
+	store := manifest.NewStore(cfg)
+	rel := release.NewClient(src)
+	notices := tx.NewNoticeCollector()
+	defer notices.Cleanup()
+
+	var buf bytes.Buffer
+	eng := tx.NewEngine(cfg, src, store, rel, notices)
+	eng.Stdout = &buf
+	eng.Stderr = &buf
+
+	ctx := manifest.WithNonInteractiveSudo(context.Background())
+	if !manifest.IsNonInteractiveSudo(ctx) {
+		t.Fatalf("expected non-interactive sudo flag on context")
+	}
+	if NeedsSudo(ctx, eng) {
+		t.Fatalf("expected NeedsSudo=false when no global completion cleanup/sync is needed")
+	}
+
+	runner := NewRunner(eng, &buf)
+	var steps []int
+	res := runner.RunAllWithProgress(ctx, false, func(completed, total int, _ string) {
+		if total != 3 {
+			t.Fatalf("expected total=3, got %d", total)
+		}
+		steps = append(steps, completed)
+	})
+	if len(steps) != 6 || steps[0] != 0 || steps[len(steps)-1] != 3 {
+		t.Fatalf("unexpected progress sequence: %v", steps)
+	}
+	if res.HasIssues() {
+		t.Fatalf("expected no issues on clean rebuild, got warnings=%d errors=%d", res.WarningCount, res.ErrorCount)
+	}
+
+	runner.warn(&res, " - [⚠️] 테스트 경고")
+	if !res.HasIssues() || res.WarningCount != 1 || len(res.Warnings) != 1 {
+		t.Fatalf("expected warning tracked, got %+v", res)
+	}
+
+	// Verify darwin always returns false for NeedsSudo
+	cfg.TargetOS = "darwin"
+	if NeedsSudo(ctx, eng) {
+		t.Fatalf("expected NeedsSudo=false on darwin")
+	}
+}

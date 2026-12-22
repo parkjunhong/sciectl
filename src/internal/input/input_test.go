@@ -1,6 +1,8 @@
 package input
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/gdamore/tcell/v2"
@@ -22,6 +24,10 @@ func TestKorean2BulsikAndFullwidthNormalization(t *testing.T) {
 		{'ㅊ', ActionCopy},
 		{'ｑ', ActionQuit},
 		{'１', ActionTab1},
+		// Precomposed Hangul syllables fall back via leading choseong
+		{'뵤', ActionQuit},
+		{'가', ActionRefresh},
+		{'나', ActionCycleSort},
 	}
 	for _, tc := range cases {
 		ev := tcell.NewEventKey(tcell.KeyRune, tc.in, tcell.ModNone)
@@ -85,5 +91,123 @@ func TestMouseHitTestTabsIssuesSplitBorderAndWheel(t *testing.T) {
 	wHit := HitTest(wheelPreview, zones)
 	if wHit.Target != MouseTargetPreview || wHit.Action != ActionScrollPreviewDown {
 		t.Fatalf("unexpected wheel hit: %+v", wHit)
+	}
+}
+
+func TestIMEGuardFcitx5SwitchAndRestore(t *testing.T) {
+	var calls []string
+	g := &IMEGuard{
+		targetOS: "linux",
+		lookPath: func(file string) (string, error) {
+			if file == "fcitx5-remote" {
+				return "/usr/bin/fcitx5-remote", nil
+			}
+			return "", context.DeadlineExceeded
+		},
+		runCmd: func(_ context.Context, name string, args ...string) (string, error) {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			if len(args) == 0 {
+				return "2", nil
+			}
+			return "", nil
+		},
+	}
+
+	g.ForceASCII()
+	g.ForceASCII() // idempotent
+	if !g.switched {
+		t.Fatalf("expected switched=true when fcitx5 active")
+	}
+	g.Restore()
+	g.Restore() // idempotent
+
+	want := []string{
+		"/usr/bin/fcitx5-remote ",
+		"/usr/bin/fcitx5-remote -c",
+		"/usr/bin/fcitx5-remote -o",
+	}
+	if strings.Join(calls, "|") != strings.Join(want, "|") {
+		t.Fatalf("unexpected fcitx5 calls: got %v, want %v", calls, want)
+	}
+}
+
+func TestIMEGuardFcitx5InactiveNoOp(t *testing.T) {
+	var calls []string
+	g := &IMEGuard{
+		targetOS: "linux",
+		lookPath: func(file string) (string, error) {
+			if file == "fcitx5-remote" {
+				return "/usr/bin/fcitx5-remote", nil
+			}
+			return "", context.DeadlineExceeded
+		},
+		runCmd: func(_ context.Context, name string, args ...string) (string, error) {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			return "1", nil
+		},
+	}
+	g.ForceASCII()
+	g.Restore()
+	if g.switched || len(calls) != 1 {
+		t.Fatalf("expected no switch/restore when fcitx5 inactive, switched=%v calls=%v", g.switched, calls)
+	}
+}
+
+func TestIMEGuardIBusSwitchAndRestore(t *testing.T) {
+	var calls []string
+	g := &IMEGuard{
+		targetOS: "linux",
+		lookPath: func(file string) (string, error) {
+			if file == "ibus" {
+				return "/usr/bin/ibus", nil
+			}
+			return "", context.DeadlineExceeded
+		},
+		runCmd: func(_ context.Context, name string, args ...string) (string, error) {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			if len(args) == 1 && args[0] == "engine" {
+				return "hangul", nil
+			}
+			return "", nil
+		},
+	}
+
+	g.ForceASCII()
+	g.Restore()
+
+	want := []string{
+		"/usr/bin/ibus engine",
+		"/usr/bin/ibus engine xkb:us::eng",
+		"/usr/bin/ibus engine hangul",
+	}
+	if strings.Join(calls, "|") != strings.Join(want, "|") {
+		t.Fatalf("unexpected ibus calls: got %v, want %v", calls, want)
+	}
+}
+
+func TestIMEGuardRemoteNoDisplayAndDarwinNoOp(t *testing.T) {
+	called := false
+	for _, g := range []*IMEGuard{
+		{
+			targetOS:     "linux",
+			remoteNoDisp: true,
+			lookPath: func(string) (string, error) {
+				called = true
+				return "/usr/bin/ibus", nil
+			},
+		},
+		{
+			targetOS: "darwin",
+			lookPath: func(string) (string, error) {
+				called = true
+				return "/usr/bin/ibus", nil
+			},
+		},
+	} {
+		g.ForceASCII()
+		g.Restore()
+	}
+	if called {
+		t.Fatalf("expected no lookPath call on remote-no-display or darwin")
 	}
 }

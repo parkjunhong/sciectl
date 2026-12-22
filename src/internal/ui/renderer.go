@@ -33,6 +33,7 @@ const (
 	ModalQuit
 	ModalIssues
 	ModalProgress
+	ModalSudoPrompt
 )
 
 var uiSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -84,6 +85,7 @@ type ProgressModalState struct {
 	Title        string
 	Active       bool
 	Success      bool
+	WarningCount int
 	ErrMessage   string
 	StartedAt    time.Time
 	FinishedAt   time.Time
@@ -93,6 +95,15 @@ type ProgressModalState struct {
 	Logs         []string
 	ScrollOffset int
 	AutoScroll   bool
+}
+
+// SudoModalState holds display state for the in-tool sudo password prompt dialog.
+// Raw passwords are never placed in ViewModel; only MaskedLength is exposed for rendering.
+type SudoModalState struct {
+	JobTitle     string
+	MaskedLength int
+	Verifying    bool
+	ErrMessage   string
 }
 
 // InstalledItem represents a single row in [Tab 1] Installed.
@@ -216,6 +227,7 @@ type ViewModel struct {
 	TxModal       TxModalState
 	ConfirmModal  ConfirmModalState
 	ProgressModal ProgressModalState
+	SudoModal     SudoModalState
 }
 
 // Render draws the complete TUI frame onto screen and returns the computed Layout.
@@ -259,6 +271,8 @@ func Render(screen tcell.Screen, vm *ViewModel, theme Theme) Layout {
 		renderIssuesModal(screen, w, h, theme)
 	case ModalProgress:
 		renderProgressModal(screen, w, h, vm, theme)
+	case ModalSudoPrompt:
+		renderSudoPromptModal(screen, w, h, vm, theme)
 	}
 
 	return layout
