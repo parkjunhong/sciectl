@@ -427,15 +427,21 @@ func saveComponentIndexJSON(cachePath, treeAPIURL, etag string, idx *ComponentIn
 	_, wErr := tmp.Write(raw)
 	cErr := tmp.Close()
 	if wErr != nil || cErr != nil {
-		_ = os.Remove(tmpPath)
+		if rErr := os.Remove(tmpPath); rErr != nil {
+			return
+		}
 		return
 	}
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		_ = os.Remove(tmpPath)
+		if rErr := os.Remove(tmpPath); rErr != nil {
+			return
+		}
 		return
 	}
 	if err := os.Rename(tmpPath, cachePath); err != nil {
-		_ = os.Remove(tmpPath)
+		if rErr := os.Remove(tmpPath); rErr != nil {
+			return
+		}
 	}
 }
 
