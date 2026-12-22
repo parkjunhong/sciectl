@@ -3,9 +3,12 @@ package app
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -451,6 +454,130 @@ func TestAppRemoveConfirmPurgeToggle(t *testing.T) {
 	if remaining != 0 {
 		t.Fatalf("expected 0 installed items after TUI purge removal, got %d", remaining)
 	}
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("App.Run returned error: %v", err)
+	}
+}
+
+func TestAppComponentFallbackWarningPreserved(t *testing.T) {
+	var treeHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tree":
+			treeHits.Add(1)
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", "1797910000")
+			http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+		case "/env/catalogs/catalogs.ini":
+			_, _ = w.Write([]byte("[setup-env]\ntitle=Setup\ncatalog_file=setup-env.catalog\n"))
+		case "/env/catalogs/setup-env.catalog":
+			_, _ = w.Write([]byte("TOOLS=utils/demo-cli, git/git-commit\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	cfg := &config.RuntimeConfig{
+		Version:        "v1.1.0",
+		Hostname:       "testhost",
+		SourceMode:     config.SourceRemote,
+		RepoBaseURL:    srv.URL,
+		RepoTreeAPIURL: srv.URL + "/tree",
+		HomeDir:        tmp,
+		BashEnvFile:    filepath.Join(tmp, ".bash_profile"),
+		XDGStateHome:   filepath.Join(tmp, "state"),
+		GlobalStateDir: filepath.Join(tmp, "global-state"),
+		XDGCacheHome:   filepath.Join(tmp, "cache"),
+		XDGDataHome:    filepath.Join(tmp, "data"),
+		XDGConfigHome:  filepath.Join(tmp, "cfg"),
+		TargetOS:       "darwin",
+		Settings:       config.DefaultSettings(),
+	}
+	src := registry.NewSource(cfg)
+	store := manifest.NewStore(cfg)
+	rel := release.NewClient(src)
+	notices := tx.NewNoticeCollector()
+	var buf bytes.Buffer
+	eng := tx.NewEngine(cfg, src, store, rel, notices)
+	eng.Stdout = &buf
+	eng.Stderr = &buf
+
+	sim := tcell.NewSimulationScreen("UTF-8")
+	if err := sim.Init(); err != nil {
+		t.Fatal(err)
+	}
+	sim.SetSize(120, 32)
+	defer func() {
+		sim.Fini()
+		notices.Cleanup()
+	}()
+
+	application := New(cfg, eng, nil, Options{
+		InitialTab:   ui.TabComponents,
+		Screen:       sim,
+		WaitForEnter: false,
+		Stdin:        strings.NewReader("\n"),
+		Stdout:       &buf,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- application.Run(ctx)
+	}()
+
+	waitUntil(t, 3*time.Second, "initial load completes with fallback warning", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return !application.state.loadingProgress.Active && application.state.compIndex != nil
+	})
+
+	application.state.mu.RLock()
+	compIdx := application.state.compIndex
+	statusMsg := application.state.statusMessage
+	statusWarn := application.state.statusIsWarn
+	statusErr := application.state.statusIsError
+	logs := append([]string(nil), application.state.loadingProgress.Logs...)
+	application.state.mu.RUnlock()
+
+	if !compIdx.FromFallback || compIdx.Source != registry.ComponentSourceCatalogUnion {
+		t.Fatalf("expected catalog-union fallback, got source=%q fallback=%v", compIdx.Source, compIdx.FromFallback)
+	}
+	if !statusWarn || statusErr {
+		t.Fatalf("expected warning status (warn=true, err=false), got warn=%v err=%v msg=%q", statusWarn, statusErr, statusMsg)
+	}
+	if !strings.Contains(statusMsg, "폴백") || !strings.Contains(statusMsg, "Rate Limit") {
+		t.Fatalf("expected fallback & rate limit warning preserved in status bar, got: %q", statusMsg)
+	}
+	if treeHits.Load() != 1 {
+		t.Fatalf("expected single API hit during startup (deduped via in-memory cache), got %d", treeHits.Load())
+	}
+	hasWarnLog := false
+	for _, ln := range logs {
+		if strings.Contains(ln, "폴백") {
+			hasWarnLog = true
+			break
+		}
+	}
+	if !hasWarnLog {
+		t.Fatalf("expected fallback warning in loading logs, got: %v", logs)
+	}
+
+	// Pressing 'r' on Tab 3 forces a fresh API attempt and keeps warning status
+	sim.InjectKey(tcell.KeyRune, 'r', tcell.ModNone)
+	waitUntil(t, 2*time.Second, "manual component refresh retries API", func() bool {
+		return treeHits.Load() >= 2
+	})
+	waitUntil(t, 2*time.Second, "manual refresh settles with warning", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.loadingCount == 0 && application.state.statusIsWarn
+	})
 
 	cancel()
 	if err := <-doneCh; err != nil {

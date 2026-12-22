@@ -35,6 +35,10 @@ type Source struct {
 	localChecked  bool
 	cacheToken    string
 	lastErr       string
+
+	compMu       sync.Mutex
+	compCache    *ComponentIndex
+	compCacheErr error
 }
 
 // NewSource creates a new registry Source with a shared Keep-Alive HTTP client.
@@ -127,6 +131,15 @@ func (s *Source) ResetLocalCache() {
 	s.localChecked = false
 	s.localRepoRoot = ""
 	s.mu.Unlock()
+	s.ResetComponentCache()
+}
+
+// ResetComponentCache clears the in-memory component discovery cache so the next call re-fetches.
+func (s *Source) ResetComponentCache() {
+	s.compMu.Lock()
+	s.compCache = nil
+	s.compCacheErr = nil
+	s.compMu.Unlock()
 }
 
 // ResetRemoteCacheToken clears the cached remote cache-busting token so the next refresh fetches fresh HEAD.
@@ -505,8 +518,8 @@ func (s *Source) ResolveToolCanonicalID(ctx context.Context, item string) string
 			}
 		}
 	}
-	comp, err := s.DiscoverComponents(ctx)
-	if err == nil {
+	comp, _ := s.DiscoverComponents(ctx)
+	if comp != nil {
 		for _, tid := range comp.Tools {
 			if path.Base(tid) == item {
 				return tid

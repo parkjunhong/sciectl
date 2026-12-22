@@ -807,7 +807,7 @@ func (e *Engine) SyncLegacyManifests(ctx context.Context) {
 	e.mu.Unlock()
 
 	idx, err := e.src.DiscoverComponents(ctx)
-	if err != nil || idx == nil {
+	if err != nil || idx == nil || idx.FromFallback {
 		return
 	}
 	cmdToTID := make(map[string]string, len(idx.Tools))
