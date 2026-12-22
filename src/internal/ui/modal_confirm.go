@@ -157,6 +157,10 @@ func renderProgressModal(screen tcell.Screen, screenW, screenH int, vm *ViewMode
 		boxTitle = fmt.Sprintf("%s %s 진행 중... (%.1fs)", frame, baseTitle, elapsed)
 		borderStyle = theme.BadgeUpdate
 		titleStyle = theme.BadgeUpdate
+	case pm.Success && pm.WarningCount > 0:
+		boxTitle = fmt.Sprintf("⚠️ %s 완료 (경고 %d건 · %.1fs)", baseTitle, pm.WarningCount, elapsed)
+		borderStyle = theme.BadgeUpdate
+		titleStyle = theme.BadgeUpdate
 	case pm.Success:
 		boxTitle = fmt.Sprintf("✅ %s 완료 (%.1fs)", baseTitle, elapsed)
 		borderStyle = theme.BadgeOK
@@ -183,6 +187,8 @@ func renderProgressModal(screen tcell.Screen, screenW, screenH int, vm *ViewMode
 		if pm.Success {
 			if pm.Total > 0 {
 				barText = BuildProgressBar(barW, pm.Total, pm.Total, vm.SpinnerFrame)
+			} else if pm.WarningCount > 0 {
+				barText = fmt.Sprintf("[%s] 100%% 완료 (경고 %d건)", strings.Repeat("█", barW), pm.WarningCount)
 			} else {
 				barText = fmt.Sprintf("[%s] 100%% 완료", strings.Repeat("█", barW))
 			}
@@ -237,6 +243,81 @@ func renderProgressModal(screen tcell.Screen, screenW, screenH int, vm *ViewMode
 		DrawText(screen, innerX, footerY, innerW, "[↑↓/PgUp/PgDn] 로그 스크롤   [Esc] 작업 취소", theme.BadgeUpdate)
 	} else {
 		DrawText(screen, innerX, footerY, innerW, "[↑↓/PgUp/PgDn] 로그 스크롤   [Enter / Esc] 닫기 및 상태 새로고침", theme.SectionTitle)
+	}
+}
+
+func renderSudoPromptModal(screen tcell.Screen, screenW, screenH int, vm *ViewModel, theme Theme) {
+	mw := 68
+	if mw > screenW-4 {
+		mw = screenW - 4
+	}
+	sm := vm.SudoModal
+	mh := 11
+	if sm.ErrMessage != "" {
+		mh = 12
+	}
+	if mw < 28 || screenH < 10 {
+		return
+	}
+	if mh > screenH-2 {
+		mh = screenH - 2
+	}
+	mx := (screenW - mw) / 2
+	my := (screenH - mh) / 2
+
+	borderStyle := theme.BadgeUpdate
+	titleStyle := theme.BadgeUpdate
+	if sm.ErrMessage != "" && !sm.Verifying {
+		borderStyle = theme.BadgeError
+		titleStyle = theme.BadgeError
+	}
+
+	FillRect(screen, mx, my, mw, mh, theme.ModalBg)
+	DrawBox(screen, mx, my, mw, mh, "🔐 관리자(sudo) 권한 인증", borderStyle, titleStyle)
+
+	innerX := mx + 2
+	innerW := mw - 4
+	if innerW < 10 {
+		return
+	}
+
+	y := my + 2
+	if sm.JobTitle != "" && y < my+mh-2 {
+		DrawText(screen, innerX, y, innerW, "실행 작업 : "+sm.JobTitle, theme.SectionTitle)
+		y++
+	}
+	if y < my+mh-2 {
+		DrawText(screen, innerX, y, innerW, "이 작업에는 sudo 권한이 필요합니다. 비밀번호를 입력해 주세요.", theme.ModalBg)
+		y += 2
+	}
+
+	if y < my+mh-2 {
+		if sm.Verifying {
+			frame := uiSpinnerFrames[vm.SpinnerFrame%len(uiSpinnerFrames)]
+			DrawText(screen, innerX, y, innerW, fmt.Sprintf("%s sudo 인증 확인 중...", frame), theme.BadgeUpdate)
+		} else {
+			maxStars := innerW - 22
+			if maxStars < 4 {
+				maxStars = 4
+			}
+			masked := strings.Repeat("*", sm.MaskedLength)
+			if sm.MaskedLength > maxStars {
+				masked = strings.Repeat("*", maxStars)
+			}
+			DrawText(screen, innerX, y, innerW, "Password : "+masked+"_", theme.RowSelected)
+		}
+		y++
+	}
+
+	if sm.ErrMessage != "" && !sm.Verifying && y < my+mh-2 {
+		DrawText(screen, innerX, y+1, innerW, "오류: "+sm.ErrMessage, theme.BadgeError)
+	}
+
+	footerY := my + mh - 2
+	if sm.Verifying {
+		DrawText(screen, innerX, footerY, innerW, "인증이 완료될 때까지 잠시 기다려 주세요...    [Esc] 취소", theme.Muted)
+	} else {
+		DrawText(screen, innerX, footerY, innerW, "[Enter] 인증 및 실행    [Backspace] 삭제    [Esc] 취소", theme.BadgeUpdate)
 	}
 }
 

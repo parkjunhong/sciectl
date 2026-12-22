@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,8 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
-	"github.com/gdamore/tcell/v2"
 	"github.com/parkjunhong/sciectl/src/internal/catalog"
 	"github.com/parkjunhong/sciectl/src/internal/config"
 	"github.com/parkjunhong/sciectl/src/internal/manifest"
@@ -888,6 +887,7 @@ func (w *modalLogWriter) pushLine(raw string) {
 }
 
 // executePendingInModal runs install/update/remove/rebuild/self-update inside the TUI ModalProgress dialog.
+// If sudo authentication is required and not currently cached, it opens ModalSudoPrompt first.
 func (a *App) executePendingInModal(ctx context.Context) {
 	a.state.mu.Lock()
 	kind := a.state.pendingKind
@@ -896,24 +896,142 @@ func (a *App) executePendingInModal(ctx context.Context) {
 	modal := a.state.txModal
 	latest := a.state.maint.LatestVersion
 	purgeData := a.state.confirmModal.ToggleEnabled && a.state.confirmModal.ToggleChecked
-	a.state.pendingKind = pendingNone
-	a.state.confirmModal = ui.ConfirmModalState{}
 	a.state.mu.Unlock()
 
+	isDryRun := isEffectiveDryRun(kind, modal.DryRun)
+	title, _ := describePendingJob(kind, plan, recs, isDryRun)
+
 	// If sudo password is genuinely required (non-dry-run privileged step & sudo -n true fails),
-	// perform minimal sudo -v authentication before returning immediately into the in-tool dialog.
-	if needsInteractiveSudo(kind, plan, recs, modal, a.cfg.TargetOS, a.selfUpdater) {
-		if err := ensureSudoCached(ctx, a.screen, a.opts.Stdin, a.opts.Stdout); err != nil {
-			a.setStatusError(fmt.Sprintf("sudo 인증 실패: %v", err))
-			a.state.mu.Lock()
-			a.state.activeModal = ui.ModalNone
+	// prompt for the password inside the TUI ModalSudoPrompt dialog before executing.
+	if a.needsInteractiveSudo(ctx, kind, plan, recs, modal) {
+		a.state.mu.Lock()
+		zeroRunes(a.state.sudoPassword)
+		a.state.sudoPassword = nil
+		a.state.pendingPurgeData = purgeData
+		a.state.confirmModal = ui.ConfirmModalState{}
+		a.state.sudoModal = ui.SudoModalState{
+			JobTitle: title,
+		}
+		a.state.activeModal = ui.ModalSudoPrompt
+		a.state.mu.Unlock()
+		a.notifyRedraw()
+		return
+	}
+
+	a.state.mu.Lock()
+	a.state.pendingKind = pendingNone
+	a.state.pendingPurgeData = false
+	a.state.confirmModal = ui.ConfirmModalState{}
+	a.state.sudoModal = ui.SudoModalState{}
+	a.state.mu.Unlock()
+
+	a.launchPendingProgressModal(ctx, kind, plan, recs, modal, latest, purgeData)
+}
+
+func (a *App) cancelSudoPrompt() {
+	a.state.mu.Lock()
+	cancelFn := a.state.activeExecCancel
+	verifying := a.state.sudoModal.Verifying
+	zeroRunes(a.state.sudoPassword)
+	a.state.sudoPassword = nil
+	a.state.sudoModal = ui.SudoModalState{}
+	a.state.confirmModal = ui.ConfirmModalState{}
+	a.state.pendingKind = pendingNone
+	a.state.pendingPurgeData = false
+	a.state.activeExecCancel = nil
+	a.state.activeModal = ui.ModalNone
+	a.state.statusMessage = "sudo 인증이 취소되었습니다."
+	a.state.statusIsError = false
+	a.state.statusIsWarn = true
+	a.state.mu.Unlock()
+	if verifying && cancelFn != nil {
+		cancelFn()
+	}
+	a.notifyRedraw()
+}
+
+func (a *App) submitSudoPassword(ctx context.Context) {
+	a.state.mu.Lock()
+	if a.state.sudoModal.Verifying {
+		a.state.mu.Unlock()
+		return
+	}
+	if len(a.state.sudoPassword) == 0 {
+		a.state.sudoModal.ErrMessage = "비밀번호를 입력해 주세요."
+		a.state.mu.Unlock()
+		a.notifyRedraw()
+		return
+	}
+	pwBytes := runesToNewlineBytes(a.state.sudoPassword)
+	zeroRunes(a.state.sudoPassword)
+	a.state.sudoPassword = nil
+
+	authCtx, authCancel := context.WithTimeout(ctx, 15*time.Second)
+	a.state.activeExecCancel = authCancel
+	a.state.sudoModal.Verifying = true
+	a.state.sudoModal.ErrMessage = ""
+	a.state.mu.Unlock()
+	a.notifyRedraw()
+
+	authFn := a.sudoAuthFn
+	if authFn == nil {
+		authFn = verifySudoPassword
+	}
+
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer authCancel()
+		defer zeroBytes(pwBytes)
+
+		err := authFn(authCtx, pwBytes)
+
+		a.state.mu.Lock()
+		// Ignore late result if user already cancelled/closed ModalSudoPrompt.
+		if a.state.activeModal != ui.ModalSudoPrompt {
 			a.state.mu.Unlock()
 			return
 		}
-	}
+		a.state.activeExecCancel = nil
+		a.state.sudoModal.Verifying = false
+		if err != nil {
+			a.state.sudoModal.ErrMessage = err.Error()
+			a.state.mu.Unlock()
+			a.notifyRedraw()
+			return
+		}
 
-	title, totalItems := describePendingJob(kind, plan, recs, modal.DryRun)
-	execCtx, execCancel := context.WithCancel(ctx)
+		kind := a.state.pendingKind
+		plan := a.state.pendingPlan
+		recs := append([]manifest.InstalledRecord(nil), a.state.pendingRecs...)
+		modal := a.state.txModal
+		latest := a.state.maint.LatestVersion
+		purgeData := a.state.pendingPurgeData
+
+		a.state.pendingKind = pendingNone
+		a.state.pendingPurgeData = false
+		a.state.confirmModal = ui.ConfirmModalState{}
+		a.state.sudoModal = ui.SudoModalState{}
+		a.state.mu.Unlock()
+
+		a.launchPendingProgressModal(ctx, kind, plan, recs, modal, latest, purgeData)
+	}()
+}
+
+func (a *App) launchPendingProgressModal(
+	ctx context.Context,
+	kind pendingExecKind,
+	plan *catalog.TransactionPlan,
+	recs []manifest.InstalledRecord,
+	modal ui.TxModalState,
+	latest string,
+	purgeData bool,
+) {
+	isDryRun := isEffectiveDryRun(kind, modal.DryRun)
+	title, totalItems := describePendingJob(kind, plan, recs, isDryRun)
+	// Always enforce non-interactive sudo ("sudo -n") inside the TUI worker goroutine
+	// so subprocesses never open /dev/tty or corrupt tcell rendering.
+	execCtx, execCancel := context.WithCancel(manifest.WithNonInteractiveSudo(ctx))
 	now := time.Now()
 
 	a.state.mu.Lock()
@@ -952,6 +1070,7 @@ func (a *App) executePendingInModal(ctx context.Context) {
 		execEng.Stderr = logW
 
 		var runErr error
+		warnCount := 0
 		switch kind {
 		case pendingCatalogInstall, pendingComponentInstall:
 			if plan != nil {
@@ -1003,8 +1122,15 @@ func (a *App) executePendingInModal(ctx context.Context) {
 			}
 		case pendingRebuildApply:
 			runner := rebuild.NewRunner(execEng, logW)
-			res := runner.RunAll(execCtx, false)
-			a.setProgressStep(3, 3, fmt.Sprintf("보정 체인 완료 (총 %d건)", res.TotalChanges()))
+			res := runner.RunAllWithProgress(execCtx, false, func(completed, total int, label string) {
+				a.setProgressStep(completed, total, label)
+			})
+			warnCount = res.WarningCount
+			if execCtx.Err() != nil {
+				runErr = execCtx.Err()
+			} else if res.ErrorCount > 0 {
+				runErr = fmt.Errorf("보정 체인 실행 중 오류 %d건, 경고 %d건이 발생했습니다", res.ErrorCount, res.WarningCount)
+			}
 		case pendingSelfUpdate:
 			if latest != "" {
 				updater := selfupdate.NewUpdater(a.cfg, a.engine.ReleaseClient(), a.engine.Store(), execEng, logW)
@@ -1015,7 +1141,7 @@ func (a *App) executePendingInModal(ctx context.Context) {
 		notices.Announce(logW)
 		logW.Flush()
 
-		if !modal.DryRun && execCtx.Err() == nil {
+		if !isDryRun && execCtx.Err() == nil {
 			a.syncInstalledState(execCtx, nil, false)
 		}
 
@@ -1024,6 +1150,7 @@ func (a *App) executePendingInModal(ctx context.Context) {
 		a.state.activeExecCancel = nil
 		a.state.progressModal.Active = false
 		a.state.progressModal.FinishedAt = finTS
+		a.state.progressModal.WarningCount = warnCount
 		if runErr != nil {
 			a.state.progressModal.Success = false
 			a.state.progressModal.ErrMessage = runErr.Error()
@@ -1031,6 +1158,12 @@ func (a *App) executePendingInModal(ctx context.Context) {
 			a.state.statusMessage = fmt.Sprintf("❌ %s 오류: %v", title, runErr)
 			a.state.statusIsError = true
 			a.state.statusIsWarn = false
+		} else if warnCount > 0 {
+			a.state.progressModal.Success = true
+			a.state.progressModal.CurrentLabel = fmt.Sprintf("경고 %d건과 함께 완료되었습니다. 로그를 확인해 주세요.", warnCount)
+			a.state.statusMessage = fmt.Sprintf("⚠️ %s 완료 (경고 %d건)", title, warnCount)
+			a.state.statusIsError = false
+			a.state.statusIsWarn = true
 		} else {
 			a.state.progressModal.Success = true
 			a.state.progressModal.CurrentLabel = "모든 작업이 정상 완료되었습니다."
@@ -1090,8 +1223,15 @@ func describePendingJob(kind pendingExecKind, plan *catalog.TransactionPlan, rec
 	}
 }
 
-func needsInteractiveSudo(kind pendingExecKind, plan *catalog.TransactionPlan, recs []manifest.InstalledRecord, modal ui.TxModalState, targetOS string, updater *selfupdate.Updater) bool {
-	if modal.DryRun || targetOS == "darwin" {
+func isEffectiveDryRun(kind pendingExecKind, dryRun bool) bool {
+	if kind == pendingRebuildApply || kind == pendingSelfUpdate {
+		return false
+	}
+	return dryRun
+}
+
+func (a *App) needsInteractiveSudo(ctx context.Context, kind pendingExecKind, plan *catalog.TransactionPlan, recs []manifest.InstalledRecord, modal ui.TxModalState) bool {
+	if isEffectiveDryRun(kind, modal.DryRun) || a.cfg.TargetOS == "darwin" || os.Geteuid() == 0 {
 		return false
 	}
 	need := false
@@ -1113,37 +1253,75 @@ func needsInteractiveSudo(kind pendingExecKind, plan *catalog.TransactionPlan, r
 				break
 			}
 		}
+	case pendingRebuildApply:
+		need = rebuild.NeedsSudo(ctx, a.engine)
 	case pendingSelfUpdate:
-		if updater != nil && updater.NeedsSudo() {
+		if a.selfUpdater != nil && a.selfUpdater.NeedsSudo() {
 			need = true
 		}
 	}
 	if !need {
 		return false
 	}
+	if a.sudoCheckFn != nil {
+		return a.sudoCheckFn(ctx)
+	}
 	if _, err := exec.LookPath("sudo"); err != nil {
 		return false
 	}
-	// If passwordless sudo or cached timestamp is already valid, stay 100% inside TUI!
-	return exec.Command("sudo", "-n", "true").Run() != nil
+	// If passwordless sudo or cached timestamp is already valid, stay inside TUI without prompting.
+	return exec.CommandContext(ctx, "sudo", "-n", "true").Run() != nil
 }
 
-func ensureSudoCached(ctx context.Context, screen tcell.Screen, stdin io.Reader, stdout io.Writer) error {
-	if err := screen.Suspend(); err != nil {
-		return err
+func verifySudoPassword(ctx context.Context, pwWithNewline []byte) error {
+	if _, err := exec.LookPath("sudo"); err != nil {
+		return fmt.Errorf("sudo 명령을 찾을 수 없습니다: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "sudo", "-v")
-	cmd.Stdin = stdin
-	cmd.Stdout = stdout
-	cmd.Stderr = stdout
-	authErr := cmd.Run()
-	resumeErr := screen.Resume()
-	screen.EnableMouse()
-	screen.Sync()
-	if authErr != nil {
-		return authErr
+	cmd := exec.CommandContext(ctx, "sudo", "-S", "-p", "", "-v")
+	cmd.Stdin = bytes.NewReader(pwWithNewline)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("인증 시간이 초과되었거나 취소되었습니다")
+		}
+		detail := strings.TrimSpace(errBuf.String())
+		if detail != "" {
+			if lines := strings.Split(detail, "\n"); len(lines) > 0 {
+				return fmt.Errorf("비밀번호가 올바르지 않습니다 (%s)", strings.TrimSpace(lines[len(lines)-1]))
+			}
+		}
+		return fmt.Errorf("비밀번호가 올바르지 않거나 권한이 없습니다")
 	}
-	return resumeErr
+	return nil
+}
+
+func runesToNewlineBytes(runes []rune) []byte {
+	size := 1 // trailing '\n'
+	for _, r := range runes {
+		size += utf8.RuneLen(r)
+	}
+	out := make([]byte, 0, size)
+	var tmp [utf8.UTFMax]byte
+	for _, r := range runes {
+		n := utf8.EncodeRune(tmp[:], r)
+		out = append(out, tmp[:n]...)
+	}
+	out = append(out, '\n')
+	return out
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func zeroRunes(r []rune) {
+	for i := range r {
+		r[i] = 0
+	}
 }
 
 func (a *App) setStatus(msg string) {

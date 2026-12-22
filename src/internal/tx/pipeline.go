@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/user"
 	"path"
 	"path/filepath"
@@ -326,13 +325,26 @@ func (e *Engine) detectPkgManager() (*syspkg.ManagerConfig, error) {
 	return pm, nil
 }
 
+func sudoAwareBaseCmd(ctx context.Context, baseCmd []string) []string {
+	if !manifest.IsNonInteractiveSudo(ctx) || len(baseCmd) == 0 || baseCmd[0] != "sudo" {
+		return baseCmd
+	}
+	if len(baseCmd) > 1 && baseCmd[1] == "-n" {
+		return baseCmd
+	}
+	out := make([]string, 0, len(baseCmd)+1)
+	out = append(out, "sudo", "-n")
+	out = append(out, baseCmd[1:]...)
+	return out
+}
+
 func (e *Engine) tryPkgUpdate(ctx context.Context, pm *syspkg.ManagerConfig) bool {
 	if e.executedFlags["_try_pkg_update"] {
 		return true
 	}
 	e.printf("\n############### _try_pkg_update ###############\n")
 	e.printf("[✨] 패키지 인덱스 업데이트 중 (%s)...\n", pm.Name)
-	if err := syspkg.RunStream(ctx, pm.UpdateCmd, nil, e.Stdin, e.Stdout, e.Stderr); err != nil {
+	if err := syspkg.RunStream(ctx, sudoAwareBaseCmd(ctx, pm.UpdateCmd), nil, e.Stdin, e.Stdout, e.Stderr); err != nil {
 		e.printf("⚠️  패키지 인덱스 업데이트에 실패했습니다: %v\n", err)
 		return false
 	}
@@ -359,10 +371,11 @@ func (e *Engine) removePackages(ctx context.Context, plan *catalog.TransactionPl
 		}
 	}
 	if len(targets) > 0 {
+		removeCmd := sudoAwareBaseCmd(ctx, pm.RemoveCmd)
 		e.printf("[✨] 불필요 패키지 제거 중: %s\n", strings.Join(targets, " "))
-		if runErr := syspkg.RunStream(ctx, pm.RemoveCmd, targets, e.Stdin, e.Stdout, e.Stderr); runErr != nil {
+		if runErr := syspkg.RunStream(ctx, removeCmd, targets, e.Stdin, e.Stdout, e.Stderr); runErr != nil {
 			for _, pkg := range targets {
-				if singleErr := syspkg.RunStream(ctx, pm.RemoveCmd, []string{pkg}, e.Stdin, e.Stdout, e.Stderr); singleErr != nil {
+				if singleErr := syspkg.RunStream(ctx, removeCmd, []string{pkg}, e.Stdin, e.Stdout, e.Stderr); singleErr != nil {
 					e.notices.Add(fmt.Sprintf(" - [remove_packages] [ERROR] '%s' 패키지 제거 실패", pkg), true)
 				}
 			}
@@ -397,14 +410,15 @@ func (e *Engine) installPackages(ctx context.Context, plan *catalog.TransactionP
 	}
 	if len(missing) > 0 {
 		e.tryPkgUpdate(ctx, pm)
+		installCmd := sudoAwareBaseCmd(ctx, pm.InstallCmd)
 		e.printf("[✨] 미설치 패키지 일괄 설치 중 (%d개): %s\n", len(missing), strings.Join(missing, " "))
-		if runErr := syspkg.RunStream(ctx, pm.InstallCmd, missing, e.Stdin, e.Stdout, e.Stderr); runErr == nil {
+		if runErr := syspkg.RunStream(ctx, installCmd, missing, e.Stdin, e.Stdout, e.Stderr); runErr == nil {
 			e.printf(" - 패키지 일괄 설치가 완료되었습니다: %s\n", strings.Join(missing, " "))
 		} else {
 			e.printf(" - 일괄 설치 중 일부 오류가 발생하여 개별 설치로 재시도합니다...\n")
 			for _, pkg := range missing {
 				if !syspkg.IsInstalled(ctx, pm, pkg) {
-					if singleErr := syspkg.RunStream(ctx, pm.InstallCmd, []string{pkg}, e.Stdin, e.Stdout, e.Stderr); singleErr == nil {
+					if singleErr := syspkg.RunStream(ctx, installCmd, []string{pkg}, e.Stdin, e.Stdout, e.Stderr); singleErr == nil {
 						e.printf(" - '%s' 설치 완료\n", pkg)
 					} else {
 						e.eprintf(" - [ERROR] '%s' 패키지 설치 실패\n", pkg)
@@ -446,8 +460,8 @@ func (e *Engine) setupSudoers(ctx context.Context, plan *catalog.TransactionPlan
 		cmdSet["/usr/bin/pacman"] = struct{}{}
 	}
 
-	if exec.CommandContext(ctx, "sudo", "test", "-f", sudoersFile).Run() == nil {
-		if out, grepErr := exec.CommandContext(ctx, "sudo", "grep", "NOPASSWD:", sudoersFile).Output(); grepErr == nil {
+	if manifest.SudoCommandContext(ctx, "test", "-f", sudoersFile).Run() == nil {
+		if out, grepErr := manifest.SudoCommandContext(ctx, "grep", "NOPASSWD:", sudoersFile).Output(); grepErr == nil {
 			for _, ln := range strings.Split(string(out), "\n") {
 				if idx := strings.Index(ln, "NOPASSWD:"); idx >= 0 {
 					for _, c := range strings.Split(ln[idx+len("NOPASSWD:"):], ",") {
@@ -497,20 +511,20 @@ func (e *Engine) setupSudoers(ctx context.Context, plan *catalog.TransactionPlan
 		}
 	}()
 
-	if visudoErr := exec.CommandContext(ctx, "sudo", "visudo", "-c", "-f", tmpPath).Run(); visudoErr != nil {
+	if visudoErr := manifest.SudoCommandContext(ctx, "visudo", "-c", "-f", tmpPath).Run(); visudoErr != nil {
 		e.eprintf(" - [❌] 'sudoers' 문법 검증(visudo)에 실패하여 설정을 취소합니다.\n")
 		e.notices.Add(" - [setup_sudoers] [❌] 'sudoers' 문법 검증 실패로 설정 취소", true)
 		return visudoErr
 	}
 
-	teeCmd := exec.CommandContext(ctx, "sudo", "tee", sudoersFile)
+	teeCmd := manifest.SudoCommandContext(ctx, "tee", sudoersFile)
 	teeCmd.Stdin = strings.NewReader(content)
 	teeCmd.Stdout = io.Discard
 	teeCmd.Stderr = e.Stderr
 	if err := teeCmd.Run(); err != nil {
 		return err
 	}
-	if err := exec.CommandContext(ctx, "sudo", "chmod", "440", sudoersFile).Run(); err != nil {
+	if err := manifest.SudoCommandContext(ctx, "chmod", "440", sudoersFile).Run(); err != nil {
 		return err
 	}
 	e.printf(" - [🛠️] '%s' sudoers 설정이 안전하게 병합 및 적용되었습니다. (%s)\n", targetUser, sudoersFile)
@@ -650,7 +664,7 @@ func (e *Engine) setupDefaultOpts(ctx context.Context) {
 			}
 		} else if data, err := os.ReadFile(vimrcFile); err == nil {
 			if !strings.Contains(string(data), `" Custom Settings by setup-env`) {
-				cmd := exec.CommandContext(ctx, "sudo", "tee", "-a", vimrcFile)
+				cmd := manifest.SudoCommandContext(ctx, "tee", "-a", vimrcFile)
 				cmd.Stdin = strings.NewReader(vimSnippet)
 				cmd.Stdout = io.Discard
 				cmd.Stderr = e.Stderr

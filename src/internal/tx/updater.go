@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -367,7 +366,7 @@ func (e *Engine) removeToolByMeta(ctx context.Context, metaFile string, opts Rem
 			return
 		}
 		if err := os.Remove(p); err != nil {
-			if sudoErr := exec.CommandContext(ctx, "sudo", "rm", "-f", "--", p).Run(); sudoErr != nil {
+			if sudoErr := manifest.SudoCommandContext(ctx, "rm", "-f", "--", p).Run(); sudoErr != nil {
 				e.eprintf(" - [⚠️] %s 삭제 실패: %s (%v)\n", label, p, sudoErr)
 				return
 			}
@@ -395,7 +394,7 @@ func (e *Engine) removeToolByMeta(ctx context.Context, metaFile string, opts Rem
 			continue
 		}
 		if err := os.RemoveAll(ed); err != nil {
-			if sudoErr := exec.CommandContext(ctx, "sudo", "rm", "-rf", "--", ed).Run(); sudoErr != nil {
+			if sudoErr := manifest.SudoCommandContext(ctx, "rm", "-rf", "--", ed).Run(); sudoErr != nil {
 				e.eprintf(" - [⚠️] 추적 디렉토리 삭제 실패: %s (%v)\n", ed, sudoErr)
 				continue
 			}
