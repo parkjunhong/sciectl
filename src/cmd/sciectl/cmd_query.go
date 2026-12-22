@@ -44,6 +44,13 @@ func runListCommand(ctx context.Context, eng *tx.Engine, inv *Invocation) error 
 	if compIdx != nil {
 		compIdxLoaded = true
 	}
+	if listType != "catalogs" && compIdxLoaded && (compIdx.FromFallback || compIdxErr != nil) {
+		reason := "원인 불명"
+		if compIdxErr != nil && strings.TrimSpace(compIdxErr.Error()) != "" {
+			reason = strings.TrimSpace(compIdxErr.Error())
+		}
+		fmt.Fprintf(os.Stderr, "[경고] 컴포넌트 폴백 목록 사용 [%s, %d개]: %s\n", compIdx.SourceLabel(), compIdx.Total(), reason)
+	}
 
 	if listType == "tools" || listType == "tool" || listType == "all" {
 		writeOutLine("🛠️  [커스텀 CLI 도구(Tools) 목록]")
