@@ -19,6 +19,7 @@ import (
 	"github.com/parkjunhong/sciectl/src/internal/config"
 	"github.com/parkjunhong/sciectl/src/internal/manifest"
 	"github.com/parkjunhong/sciectl/src/internal/rebuild"
+	"github.com/parkjunhong/sciectl/src/internal/registry"
 	"github.com/parkjunhong/sciectl/src/internal/selfupdate"
 	"github.com/parkjunhong/sciectl/src/internal/tx"
 	"github.com/parkjunhong/sciectl/src/internal/ui"
@@ -104,8 +105,9 @@ func RefreshCacheWithDiff(ctx context.Context, cfg *config.RuntimeConfig, eng *t
 		}
 	}
 
-	// Refresh canonical 4 component cache files
-	if compIdx, compErr := src.DiscoverComponents(ctx); compErr == nil && compIdx != nil {
+	// Refresh canonical 4 component cache files (only on non-fallback primary success)
+	src.ResetComponentCache()
+	if compIdx, compErr := src.DiscoverComponents(ctx); compErr == nil && compIdx != nil && !compIdx.FromFallback {
 		canonicalFiles := []struct {
 			name  string
 			items []string
@@ -320,6 +322,7 @@ func (a *App) runInitialLoadAsync(ctx context.Context) {
 
 		// Run Stage 2 (Catalogs), Stage 3 (Components), and Stage 4 (Remote Versions) concurrently
 		var stageWG sync.WaitGroup
+		var compWarnMsg string
 
 		stageWG.Add(1)
 		go func() {
@@ -345,13 +348,19 @@ func (a *App) runInitialLoadAsync(ctx context.Context) {
 			a.updateLoadStage("components", 1, "", "Canonical 컴포넌트 스캔 중...")
 			compIdx, err := a.engine.Source().DiscoverComponents(c)
 			if err != nil && compIdx == nil {
+				compWarnMsg = fmt.Sprintf("⚠ 컴포넌트 스캔 실패: %v", err)
 				a.updateLoadStage("components", 2, "오류", fmt.Sprintf("컴포넌트 스캔 실패: %v", err))
 				return
 			}
 			a.state.mu.Lock()
 			a.state.compIndex = compIdx
 			a.state.mu.Unlock()
-			totalComp := len(compIdx.Tools) + len(compIdx.Installers) + len(compIdx.Commands) + len(compIdx.Keys)
+			totalComp := compIdx.Total()
+			if err != nil || compIdx.FromFallback {
+				compWarnMsg = formatComponentFallbackWarning(compIdx, err)
+				a.updateLoadStage("components", 2, fmt.Sprintf("%d개 (폴백)", totalComp), compWarnMsg)
+				return
+			}
 			a.updateLoadStage("components", 2, fmt.Sprintf("%d개", totalComp), fmt.Sprintf("✓ 컴포넌트 스캔 완료 (도구 %d · 인스톨러 %d · 커맨드 %d · 키 %d)", len(compIdx.Tools), len(compIdx.Installers), len(compIdx.Commands), len(compIdx.Keys)))
 		}()
 
@@ -381,7 +390,13 @@ func (a *App) runInitialLoadAsync(ctx context.Context) {
 			}
 		}
 		a.state.statusIsError = false
-		a.state.statusMessage = fmt.Sprintf("✅ 초기화 완료: 설치 항목 %d개 (업데이트 가능 %d개) · 카탈로그 %d개", len(a.state.allInstalled), updCnt, catCnt)
+		if compWarnMsg != "" {
+			a.state.statusIsWarn = true
+			a.state.statusMessage = compWarnMsg
+		} else {
+			a.state.statusIsWarn = false
+			a.state.statusMessage = fmt.Sprintf("✅ 초기화 완료: 설치 항목 %d개 (업데이트 가능 %d개) · 카탈로그 %d개", len(a.state.allInstalled), updCnt, catCnt)
+		}
 		a.state.mu.Unlock()
 	})
 }
@@ -432,6 +447,7 @@ func (a *App) loadInstalledAsync(ctx context.Context, checkRemote bool) {
 		updCnt, upToDateCnt, unknownCnt, elapsed := a.runVersionCheckStreaming(c, recs, false, false)
 		a.state.mu.Lock()
 		a.state.statusIsError = false
+		a.state.statusIsWarn = false
 		if unknownCnt > 0 {
 			a.state.statusMessage = fmt.Sprintf("✅ 원격 최신 버전 확인 완료: %d개 (⬆ 업데이트 %d · ✓ 최신 %d · ? 실패 %d · %.1fs)", len(recs), updCnt, upToDateCnt, unknownCnt, elapsed.Seconds())
 		} else {
@@ -659,6 +675,7 @@ func (a *App) loadCatalogsAsync(ctx context.Context) {
 		a.state.mu.Lock()
 		a.state.catalogIndex = idx
 		a.state.statusIsError = false
+		a.state.statusIsWarn = false
 		a.state.statusMessage = fmt.Sprintf("✅ 카탈로그 %d개 로드 완료", len(idx.Order))
 		a.state.mu.Unlock()
 		a.notifyRedraw()
@@ -694,6 +711,7 @@ func (a *App) loadCatalogPreviewAsync(ctx context.Context, catID string) {
 
 func (a *App) loadComponentsAsync(ctx context.Context) {
 	a.spawnAsync(ctx, "Canonical 컴포넌트 스캔 중...", func(c context.Context) {
+		a.engine.Source().ResetComponentCache()
 		idx, err := a.engine.Source().DiscoverComponents(c)
 		if err != nil && idx == nil {
 			a.setStatusError(fmt.Sprintf("컴포넌트 조회 실패: %v", err))
@@ -701,9 +719,26 @@ func (a *App) loadComponentsAsync(ctx context.Context) {
 		}
 		a.state.mu.Lock()
 		a.state.compIndex = idx
+		if err != nil || idx.FromFallback {
+			a.state.statusIsError = false
+			a.state.statusIsWarn = true
+			a.state.statusMessage = formatComponentFallbackWarning(idx, err)
+		} else {
+			a.state.statusIsError = false
+			a.state.statusIsWarn = false
+			a.state.statusMessage = fmt.Sprintf("✅ 컴포넌트 %d개 갱신 완료 (%s)", idx.Total(), idx.SourceLabel())
+		}
 		a.state.mu.Unlock()
 		a.notifyRedraw()
 	})
+}
+
+func formatComponentFallbackWarning(idx *registry.ComponentIndex, err error) string {
+	reason := "원인 불명"
+	if err != nil && strings.TrimSpace(err.Error()) != "" {
+		reason = strings.TrimSpace(err.Error())
+	}
+	return fmt.Sprintf("⚠ 컴포넌트 폴백 사용 [%s, %d개] — %s", idx.SourceLabel(), idx.Total(), reason)
 }
 
 func (a *App) loadComponentDetailAsync(ctx context.Context, kind, id string) {
@@ -747,11 +782,13 @@ func (a *App) runMaintenanceRefreshAsync(ctx context.Context) {
 			a.state.maint.RefreshSummary = fmt.Sprintf("캐시 갱신 오류: %v", err)
 			a.state.statusMessage = a.state.maint.RefreshSummary
 			a.state.statusIsError = true
+			a.state.statusIsWarn = false
 		} else {
 			a.state.maint.RefreshSummary = summary
 			a.state.maint.DiffEntries = diffs
 			a.state.statusMessage = "✅ " + summary
 			a.state.statusIsError = false
+			a.state.statusIsWarn = false
 		}
 		a.state.previewScroll = 0
 		a.state.mu.Unlock()
@@ -768,6 +805,7 @@ func (a *App) runMaintenanceRebuildDryRunAsync(ctx context.Context) {
 		a.state.previewScroll = 0
 		a.state.statusMessage = fmt.Sprintf("✅ Rebuild Dry-Run 완료 (예정 보정: %d건)", res.TotalChanges())
 		a.state.statusIsError = false
+		a.state.statusIsWarn = false
 		a.state.mu.Unlock()
 	})
 }
@@ -782,10 +820,12 @@ func (a *App) runMaintenanceSelfCheckAsync(ctx context.Context) {
 		if err != nil {
 			a.state.maint.SelfCheckStatus = fmt.Sprintf("최신 릴리스 확인 실패: %v", err)
 			a.state.statusIsError = true
+			a.state.statusIsWarn = false
 		} else {
 			a.state.maint.LatestVersion = info.LatestTag
 			a.state.maint.SelfUpdatable = info.Updatable
 			a.state.statusIsError = false
+			a.state.statusIsWarn = false
 			if info.Updatable {
 				a.state.maint.SelfCheckStatus = fmt.Sprintf("⬆ 새 릴리스 사용 가능: %s -> %s", info.CurrentVersion, info.LatestTag)
 			} else {
@@ -990,11 +1030,13 @@ func (a *App) executePendingInModal(ctx context.Context) {
 			a.state.progressModal.CurrentLabel = fmt.Sprintf("실패: %v", runErr)
 			a.state.statusMessage = fmt.Sprintf("❌ %s 오류: %v", title, runErr)
 			a.state.statusIsError = true
+			a.state.statusIsWarn = false
 		} else {
 			a.state.progressModal.Success = true
 			a.state.progressModal.CurrentLabel = "모든 작업이 정상 완료되었습니다."
 			a.state.statusMessage = fmt.Sprintf("✅ %s 완료", title)
 			a.state.statusIsError = false
+			a.state.statusIsWarn = false
 		}
 		if a.state.loadingCount == 0 {
 			a.state.busyMessage = ""
@@ -1108,6 +1150,7 @@ func (a *App) setStatus(msg string) {
 	a.state.mu.Lock()
 	a.state.statusMessage = msg
 	a.state.statusIsError = false
+	a.state.statusIsWarn = false
 	a.state.mu.Unlock()
 }
 
@@ -1115,6 +1158,7 @@ func (a *App) setStatusError(msg string) {
 	a.state.mu.Lock()
 	a.state.statusMessage = msg
 	a.state.statusIsError = true
+	a.state.statusIsWarn = false
 	a.state.mu.Unlock()
 }
 

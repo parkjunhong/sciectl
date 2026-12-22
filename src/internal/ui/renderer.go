@@ -178,6 +178,7 @@ type ViewModel struct {
 	ActiveTab       TabID
 	StatusMessage   string
 	StatusIsError   bool
+	StatusIsWarn    bool
 	Busy            bool
 	BusyMessage     string
 	Loading         bool
@@ -642,6 +643,8 @@ func renderStatusBar(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) {
 		msg = " " + vm.StatusMessage
 		if vm.StatusIsError {
 			statusStyle = tcell.StyleDefault.Foreground(tcell.NewRGBColor(247, 118, 142)).Background(tcell.NewRGBColor(36, 40, 59)).Bold(true)
+		} else if vm.StatusIsWarn {
+			statusStyle = tcell.StyleDefault.Foreground(tcell.NewRGBColor(224, 175, 104)).Background(tcell.NewRGBColor(36, 40, 59)).Bold(true)
 		} else {
 			statusStyle = tcell.StyleDefault.Foreground(tcell.NewRGBColor(158, 206, 106)).Background(tcell.NewRGBColor(36, 40, 59))
 		}

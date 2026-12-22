@@ -39,6 +39,7 @@ type State struct {
 	draggingSplit   bool
 	statusMessage   string
 	statusIsError   bool
+	statusIsWarn    bool
 	busyMessage     string
 	loadingCount    int
 	loadingProgress ui.LoadingProgressState
@@ -352,6 +353,7 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 		ActiveTab:       s.activeTab,
 		StatusMessage:   s.statusMessage,
 		StatusIsError:   s.statusIsError,
+		StatusIsWarn:    s.statusIsWarn,
 		Busy:            busy,
 		BusyMessage:     s.busyMessage,
 		Loading:         s.loadingCount > 0,
