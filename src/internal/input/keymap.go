@@ -110,10 +110,32 @@ var korean2SetToASCII = map[rune]rune{
 	'\u1173': 'm',
 }
 
-// NormalizeRune converts Korean 2-bulsik jamo and fullwidth ASCII characters to ASCII equivalents.
+const (
+	hangulSyllableBase = 0xAC00
+	hangulSyllableEnd  = 0xD7A3
+	hangulJungCount    = 21
+	hangulJongCount    = 28
+)
+
+// hangulChoseongToASCII maps standard 2-bulsik choseong index (0..18) to ASCII key.
+var hangulChoseongToASCII = [19]rune{
+	'r', 'R', 's', 'e', 'E', 'f', 'a', 'q', 'Q', 't',
+	'T', 'd', 'w', 'W', 'c', 'z', 'x', 'v', 'g',
+}
+
+// NormalizeRune converts Korean 2-bulsik jamo, precomposed Hangul syllables
+// (via leading choseong fallback), and fullwidth ASCII characters to ASCII equivalents.
 func NormalizeRune(r rune) rune {
 	if mapped, ok := korean2SetToASCII[r]; ok {
 		return mapped
+	}
+	// Precomposed Hangul syllables (U+AC00..U+D7A3): fall back to leading choseong key.
+	if r >= hangulSyllableBase && r <= hangulSyllableEnd {
+		sIdx := int(r - hangulSyllableBase)
+		choIdx := sIdx / (hangulJungCount * hangulJongCount)
+		if choIdx >= 0 && choIdx < len(hangulChoseongToASCII) {
+			return hangulChoseongToASCII[choIdx]
+		}
 	}
 	// Fullwidth ASCII variants (U+FF01..U+FF5E)
 	if r >= 0xFF01 && r <= 0xFF5E {

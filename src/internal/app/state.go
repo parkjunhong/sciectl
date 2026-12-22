@@ -79,6 +79,9 @@ type State struct {
 	txModal          ui.TxModalState
 	confirmModal     ui.ConfirmModalState
 	progressModal    ui.ProgressModalState
+	sudoModal        ui.SudoModalState
+	sudoPassword     []rune
+	pendingPurgeData bool
 	activeExecCancel context.CancelFunc
 	pendingKind      pendingExecKind
 	pendingPlan      *catalog.TransactionPlan
@@ -338,7 +341,10 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 		vc.Logs = append([]ui.VersionCheckLogLine(nil), s.versionCheck.Logs...)
 	}
 
-	busy := s.loadingCount > 0 || s.loadingProgress.Active || s.progressModal.Active || s.versionCheck.Active
+	busy := s.loadingCount > 0 || s.loadingProgress.Active || s.progressModal.Active || s.versionCheck.Active || s.sudoModal.Verifying
+
+	sm := s.sudoModal
+	sm.MaskedLength = len(s.sudoPassword)
 
 	return &ui.ViewModel{
 		Version:         cfg.Version,
@@ -381,6 +387,7 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 		TxModal:         s.txModal,
 		ConfirmModal:    s.confirmModal,
 		ProgressModal:   pm,
+		SudoModal:       sm,
 	}
 }
 

@@ -84,7 +84,7 @@ func (e *Engine) InstallCompletion(
 		}
 		if compDir == "" {
 			compDir = "/etc/bash_completion.d"
-			if mkErr := exec.CommandContext(ctx, "sudo", "mkdir", "-p", compDir).Run(); mkErr != nil {
+			if mkErr := manifest.SudoCommandContext(ctx, "mkdir", "-p", compDir).Run(); mkErr != nil {
 				return "", mkErr
 			}
 		}

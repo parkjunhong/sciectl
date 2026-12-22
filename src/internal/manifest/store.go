@@ -225,7 +225,7 @@ func (s *Store) DeleteTool(ctx context.Context, cmdName, scope string) error {
 		return nil
 	}
 	if scope == "global" && !isWritableFile(metaFile) {
-		cmd := exec.CommandContext(ctx, "sudo", "rm", "-f", "--", metaFile)
+		cmd := SudoCommandContext(ctx, "rm", "-f", "--", metaFile)
 		return cmd.Run()
 	}
 	if err := os.Remove(metaFile); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -525,6 +525,37 @@ func SortInstalledRecords(orderBy string, records []InstalledRecord) ([]Installe
 	return out, nil
 }
 
+type nonInteractiveSudoKey struct{}
+
+// WithNonInteractiveSudo returns a derived context that forces all sudo helper
+// commands executed with it to pass "-n" so they never open /dev/tty or block.
+func WithNonInteractiveSudo(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, nonInteractiveSudoKey{}, true)
+}
+
+// IsNonInteractiveSudo reports whether ctx enforces non-interactive sudo ("sudo -n").
+func IsNonInteractiveSudo(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(nonInteractiveSudoKey{}).(bool)
+	return v
+}
+
+// SudoCommandContext builds an *exec.Cmd for sudo, prepending "-n" when ctx
+// was created with WithNonInteractiveSudo.
+func SudoCommandContext(ctx context.Context, args ...string) *exec.Cmd {
+	fullArgs := make([]string, 0, len(args)+1)
+	if IsNonInteractiveSudo(ctx) && (len(args) == 0 || args[0] != "-n") {
+		fullArgs = append(fullArgs, "-n")
+	}
+	fullArgs = append(fullArgs, args...)
+	return exec.CommandContext(ctx, "sudo", fullArgs...)
+}
+
 // AtomicMoveFile moves src to dest with mode permissions, supporting cross-device fallback and sudo.
 func AtomicMoveFile(ctx context.Context, src, dest string, useSudo bool, mode os.FileMode, targetOS string) error {
 	modeStr := fmt.Sprintf("%o", mode.Perm())
@@ -534,15 +565,15 @@ func AtomicMoveFile(ctx context.Context, src, dest string, useSudo bool, mode os
 			ownerGroup = "root:wheel"
 		}
 		steps := [][]string{
-			{"sudo", "mkdir", "-p", filepath.Dir(dest)},
-			{"sudo", "mv", "-f", src, dest},
-			{"sudo", "chown", ownerGroup, dest},
-			{"sudo", "chmod", modeStr, dest},
+			{"mkdir", "-p", filepath.Dir(dest)},
+			{"mv", "-f", src, dest},
+			{"chown", ownerGroup, dest},
+			{"chmod", modeStr, dest},
 		}
 		for _, args := range steps {
-			cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+			cmd := SudoCommandContext(ctx, args...)
 			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("command %v failed: %w (%s)", args, err, strings.TrimSpace(string(out)))
+				return fmt.Errorf("sudo %v failed: %w (%s)", args, err, strings.TrimSpace(string(out)))
 			}
 		}
 		return nil
