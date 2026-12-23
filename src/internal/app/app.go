@@ -41,6 +41,7 @@ type App struct {
 	theme       ui.Theme
 	screen      tcell.Screen
 	imeGuard    *input.IMEGuard
+	layoutMu    sync.RWMutex
 	lastLayout  ui.Layout
 	redrawCh    chan struct{}
 	wg          sync.WaitGroup
@@ -179,43 +180,57 @@ func (a *App) Run(parentCtx context.Context) error {
 	}
 }
 
+func (a *App) setLastLayout(l ui.Layout) {
+	a.layoutMu.Lock()
+	a.lastLayout = l
+	a.layoutMu.Unlock()
+}
+
+func (a *App) getLastLayout() ui.Layout {
+	a.layoutMu.RLock()
+	l := a.lastLayout
+	a.layoutMu.RUnlock()
+	return l
+}
+
 func (a *App) draw() {
 	vm := a.state.BuildViewModel(a.cfg, a.engine.Source())
-	a.lastLayout = ui.Render(a.screen, vm, a.theme)
+	a.setLastLayout(ui.Render(a.screen, vm, a.theme))
 	a.screen.Show()
 }
 
 func (a *App) hitZones() input.HitZones {
+	layout := a.getLastLayout()
 	hz := input.HitZones{
 		IssuesRect: input.Rect{
-			X: a.lastLayout.IssuesBox.X,
-			Y: a.lastLayout.IssuesBox.Y,
-			W: a.lastLayout.IssuesBox.W,
-			H: a.lastLayout.IssuesBox.H,
+			X: layout.IssuesBox.X,
+			Y: layout.IssuesBox.Y,
+			W: layout.IssuesBox.W,
+			H: layout.IssuesBox.H,
 		},
 		SplitArea: input.Rect{
-			X: a.lastLayout.SplitArea.X,
-			Y: a.lastLayout.SplitArea.Y,
-			W: a.lastLayout.SplitArea.W,
-			H: a.lastLayout.SplitArea.H,
+			X: layout.SplitArea.X,
+			Y: layout.SplitArea.Y,
+			W: layout.SplitArea.W,
+			H: layout.SplitArea.H,
 		},
-		SplitBorderX: a.lastLayout.SplitBorderX,
+		SplitBorderX: layout.SplitBorderX,
 		ListRect: input.Rect{
-			X: a.lastLayout.LeftPane.X,
-			Y: a.lastLayout.LeftPane.Y,
-			W: a.lastLayout.LeftPane.W,
-			H: a.lastLayout.LeftPane.H,
+			X: layout.LeftPane.X,
+			Y: layout.LeftPane.Y,
+			W: layout.LeftPane.W,
+			H: layout.LeftPane.H,
 		},
-		ListHeaderH: maxListHeaderH(a.lastLayout.ListHeaderH),
+		ListHeaderH: maxListHeaderH(layout.ListHeaderH),
 		PreviewRect: input.Rect{
-			X: a.lastLayout.RightPane.X,
-			Y: a.lastLayout.RightPane.Y,
-			W: a.lastLayout.RightPane.W,
-			H: a.lastLayout.RightPane.H,
+			X: layout.RightPane.X,
+			Y: layout.RightPane.Y,
+			W: layout.RightPane.W,
+			H: layout.RightPane.H,
 		},
 	}
 	for i := 0; i < 4; i++ {
-		tb := a.lastLayout.TabBoxes[i]
+		tb := layout.TabBoxes[i]
 		hz.TabRects[i] = input.Rect{X: tb.X, Y: tb.Y, W: tb.W, H: tb.H}
 	}
 	return hz
@@ -266,8 +281,9 @@ func (a *App) handleMouse(ctx context.Context, ev *tcell.EventMouse) bool {
 
 	// Continue or finalize active split-border drag.
 	if dragging {
-		if btns&tcell.Button1 != 0 && a.lastLayout.SplitArea.W > 0 {
-			ratio := float64(mx-a.lastLayout.SplitArea.X) / float64(a.lastLayout.SplitArea.W)
+		layout := a.getLastLayout()
+		if btns&tcell.Button1 != 0 && layout.SplitArea.W > 0 {
+			ratio := float64(mx-layout.SplitArea.X) / float64(layout.SplitArea.W)
 			a.setSplitRatio(ratio, false)
 			return false
 		}

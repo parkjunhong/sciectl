@@ -93,86 +93,116 @@ func TestAppQuitConfirmationResizeAndInToolModalProgress(t *testing.T) {
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
 	doneCh := make(chan error, 1)
 	go func() {
 		doneCh <- application.Run(ctx)
 	}()
+	stopped := false
+	stopApp := func() {
+		if !stopped {
+			stopped = true
+			cancel()
+			if err := <-doneCh; err != nil {
+				t.Errorf("App.Run returned error: %v", err)
+			}
+		}
+	}
+	defer stopApp()
 
-	time.Sleep(150 * time.Millisecond)
+	waitUntil(t, 2*time.Second, "initial load and first layout", func() bool {
+		application.state.mu.RLock()
+		loaded := !application.state.loadingProgress.Active
+		application.state.mu.RUnlock()
+		return loaded && application.getLastLayout().SplitBorderX > 0
+	})
 
 	// 1. Shift+Right adjusts split ratio
 	application.state.mu.RLock()
 	origRatio := application.state.splitRatio
 	application.state.mu.RUnlock()
+	origBorderX := application.getLastLayout().SplitBorderX
 
 	sim.InjectKey(tcell.KeyRight, 0, tcell.ModShift)
-	time.Sleep(40 * time.Millisecond)
+	waitUntil(t, 1*time.Second, "Shift+Right increases splitRatio and layout border", func() bool {
+		application.state.mu.RLock()
+		curRatio := application.state.splitRatio
+		application.state.mu.RUnlock()
+		return curRatio > origRatio && application.getLastLayout().SplitBorderX > origBorderX
+	})
 
 	application.state.mu.RLock()
 	afterKeyRatio := application.state.splitRatio
 	application.state.mu.RUnlock()
-	if afterKeyRatio <= origRatio {
-		t.Fatalf("expected Shift+Right to increase splitRatio: orig=%.2f after=%.2f", origRatio, afterKeyRatio)
-	}
 
 	// 2. Mouse drag on center divider adjusts split ratio
-	borderX := application.lastLayout.SplitBorderX
+	borderX := application.getLastLayout().SplitBorderX
 	sim.InjectMouse(borderX, 10, tcell.Button1, tcell.ModNone)
+	waitUntil(t, 1*time.Second, "split drag started", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.draggingSplit
+	})
 	sim.InjectMouse(borderX-12, 10, tcell.Button1, tcell.ModNone)
 	sim.InjectMouse(borderX-12, 10, tcell.ButtonNone, tcell.ModNone)
-	time.Sleep(40 * time.Millisecond)
-
-	application.state.mu.RLock()
-	afterDragRatio := application.state.splitRatio
-	application.state.mu.RUnlock()
-	if afterDragRatio >= afterKeyRatio {
-		t.Fatalf("expected left drag to decrease splitRatio: before=%.2f after=%.2f", afterKeyRatio, afterDragRatio)
-	}
+	waitUntil(t, 1*time.Second, "left drag decreases splitRatio", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return !application.state.draggingSplit && application.state.splitRatio < afterKeyRatio
+	})
 
 	// 3. In-tool install dialog (Components tab -> install utils/demo-cli -> confirm -> ModalProgress completes)
 	sim.InjectKey(tcell.KeyRune, '3', tcell.ModNone) // Components tab
-	time.Sleep(40 * time.Millisecond)
+	waitUntil(t, 1*time.Second, "components tab active", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeTab == ui.TabComponents
+	})
 	sim.InjectKey(tcell.KeyRune, 'i', tcell.ModNone) // Open confirm modal
-	time.Sleep(40 * time.Millisecond)
+	waitUntil(t, 1*time.Second, "install confirm modal open", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalConfirm
+	})
 	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone) // Execute in-tool ModalProgress
-	time.Sleep(250 * time.Millisecond)
-
-	application.state.mu.RLock()
-	activeModal := application.state.activeModal
-	progLogs := len(application.state.progressModal.Logs)
-	progSuccess := application.state.progressModal.Success
-	application.state.mu.RUnlock()
-	if activeModal != ui.ModalProgress || progLogs == 0 || !progSuccess {
-		t.Fatalf("expected completed ModalProgress with logs, got modal=%v logs=%d success=%v", activeModal, progLogs, progSuccess)
-	}
+	waitUntil(t, 2*time.Second, "install ModalProgress completed with logs", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalProgress &&
+			!application.state.progressModal.Active &&
+			len(application.state.progressModal.Logs) > 0 &&
+			application.state.progressModal.Success
+	})
 	sim.InjectKey(tcell.KeyEnter, 0, tcell.ModNone) // Close ModalProgress
-	time.Sleep(40 * time.Millisecond)
+	waitUntil(t, 1*time.Second, "install ModalProgress closed", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalNone
+	})
 
 	// 4. [q] opens Quit confirmation modal -> [n] cancels -> [q] + [y] exits cleanly
 	sim.InjectKey(tcell.KeyRune, 'ㅂ', tcell.ModNone) // Korean 'q'
-	time.Sleep(40 * time.Millisecond)
-	application.state.mu.RLock()
-	quitModal := application.state.activeModal
-	application.state.mu.RUnlock()
-	if quitModal != ui.ModalQuit {
-		t.Fatalf("expected ModalQuit on [q], got %v", quitModal)
-	}
+	waitUntil(t, 1*time.Second, "ModalQuit opened on Korean q", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalQuit
+	})
 
 	sim.InjectKey(tcell.KeyRune, 'n', tcell.ModNone) // Cancel quit
-	time.Sleep(40 * time.Millisecond)
-	application.state.mu.RLock()
-	afterCancel := application.state.activeModal
-	application.state.mu.RUnlock()
-	if afterCancel != ui.ModalNone {
-		t.Fatalf("expected ModalNone after canceling quit, got %v", afterCancel)
-	}
+	waitUntil(t, 1*time.Second, "ModalQuit cancelled", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalNone
+	})
 
 	sim.InjectKey(tcell.KeyRune, 'q', tcell.ModNone) // Open quit modal again
-	time.Sleep(40 * time.Millisecond)
+	waitUntil(t, 1*time.Second, "ModalQuit reopened", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalQuit
+	})
 	sim.InjectKey(tcell.KeyRune, 'y', tcell.ModNone) // Confirm quit
 
+	stopped = true
 	if err := <-doneCh; err != nil {
 		t.Fatalf("App.Run returned error: %v", err)
 	}
