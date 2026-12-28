@@ -39,9 +39,9 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 
 	innerX := left.X + 1
 	innerW := left.W - 2
-	listHeaderH := 2
+	baseHeaderH := 2
 	if innerW < 4 || left.H < 4 {
-		return listHeaderH
+		return baseHeaderH
 	}
 
 	// Filter bar inside left pane
@@ -60,7 +60,17 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 	// Inline 2-row live progress banner during active remote version checks.
 	if vm.VersionCheck.Active && left.H >= 8 && innerW >= 24 {
 		renderVersionCheckBanner(screen, innerX, left.Y+2, innerW, vm, theme)
-		listHeaderH = 4
+		baseHeaderH = 4
+	}
+
+	// Table column header row: Type | ID | Scope | Version
+	baseVerW := computeInstalledBaseVerWidth(vm.InstalledItems)
+	headerY := left.Y + baseHeaderH
+	listHeaderH := baseHeaderH + 1
+	if headerY < left.Y+left.H-1 {
+		FillRect(screen, innerX, headerY, innerW, 1, theme.StatusBar)
+		headerLine := formatInstalledHeaderLine(innerW, baseVerW)
+		DrawText(screen, innerX, headerY, innerW, headerLine, theme.StatusBarDetail)
 	}
 
 	listTop := left.Y + listHeaderH
@@ -73,7 +83,6 @@ func renderInstalledPanel(screen tcell.Screen, layout Layout, vm *ViewModel, the
 	if len(vm.InstalledItems) == 0 {
 		DrawText(screen, innerX+1, listTop+1, innerW-2, "표시할 설치 항목이 없습니다.", theme.Muted)
 	} else {
-		baseVerW := computeInstalledBaseVerWidth(vm.InstalledItems)
 		start := computeScrollWindow(vm.InstalledCursor, len(vm.InstalledItems), visibleRows)
 		for row := 0; row < visibleRows; row++ {
 			idx := start + row
@@ -167,6 +176,78 @@ func formatInstalledVersionBadge(item InstalledItem, spinnerFrame int) string {
 	return verBadge
 }
 
+const installedScopeColW = 6
+
+type installedColLayout struct {
+	idW      int
+	scopeW   int
+	verW     int
+	gap      int
+	rightPad int
+}
+
+func computeInstalledColumns(innerW, baseVerW, curVerW int) installedColLayout {
+	const prefixW = 13 // " [ ] tool    "
+	needVerW := baseVerW
+	if curVerW > needVerW {
+		needVerW = curVerW
+	}
+
+	for _, cfg := range []struct {
+		scopeW   int
+		gap      int
+		rightPad int
+	}{
+		{installedScopeColW, 2, 1},
+		{installedScopeColW, 1, 1},
+		{installedScopeColW, 1, 0},
+	} {
+		idW := innerW - prefixW - cfg.gap - cfg.scopeW - cfg.gap - needVerW - cfg.rightPad
+		if idW >= 6 {
+			return installedColLayout{
+				idW:      idW,
+				scopeW:   cfg.scopeW,
+				verW:     needVerW,
+				gap:      cfg.gap,
+				rightPad: cfg.rightPad,
+			}
+		}
+	}
+
+	// Narrow fallback: keep Scope when possible, or gracefully omit Scope on tiny panes.
+	scopeW := installedScopeColW
+	gap := 1
+	idW := innerW - prefixW - gap - scopeW - gap - needVerW
+	if idW < 4 {
+		scopeW = 0
+		idW = innerW - prefixW - gap - needVerW
+	}
+	if idW < 4 {
+		idW = 4
+		maxVerW := innerW - prefixW - gap - idW
+		if maxVerW < 0 {
+			maxVerW = 0
+		}
+		needVerW = maxVerW
+	}
+	return installedColLayout{
+		idW:    idW,
+		scopeW: scopeW,
+		verW:   needVerW,
+		gap:    gap,
+	}
+}
+
+func formatInstalledHeaderLine(innerW, baseVerW int) string {
+	cols := computeInstalledColumns(innerW, baseVerW, baseVerW)
+	prefix := "     " + PadDisplay("Type", 7) + " "
+	sep := strings.Repeat(" ", cols.gap)
+	if cols.scopeW > 0 {
+		return prefix + PadDisplay("ID", cols.idW) + sep + PadDisplay("Scope", cols.scopeW) + sep + PadDisplay("Version", cols.verW)
+	}
+	return prefix + PadDisplay("ID", cols.idW) + sep + PadDisplay("Version", cols.verW)
+}
+
 func formatInstalledRowLine(item InstalledItem, innerW, baseVerW, spinnerFrame int) string {
 	head, verCell := formatInstalledRowParts(item, innerW, baseVerW, spinnerFrame)
 	return head + verCell
@@ -179,48 +260,32 @@ func formatInstalledRowParts(item InstalledItem, innerW, baseVerW, spinnerFrame 
 	}
 	recType := PadDisplay(item.Record.RecType, 7)
 	prefix := fmt.Sprintf(" %s %s ", mark, recType)
-	prefixW := DisplayWidth(prefix) // 13 cells
 
 	verBadge := formatInstalledVersionBadge(item, spinnerFrame)
 	if item.Record.RecType == "ssh-key" && item.Status != "updatable" {
 		verBadge = TruncateDisplay(verBadge, baseVerW, "…")
 	}
 	curVerW := DisplayWidth(verBadge)
-	needVerW := baseVerW
-	if curVerW > needVerW {
-		needVerW = curVerW
-	}
-
-	gap := 2
-	rightPad := 1
-	idW := innerW - prefixW - gap - needVerW - rightPad
-	if idW < 8 {
-		gap = 1
-		idW = innerW - prefixW - gap - needVerW - rightPad
-	}
-	if idW < 6 {
-		rightPad = 0
-		idW = innerW - prefixW - gap - needVerW
-	}
-	if idW < 4 {
-		// Extremely narrow pane fallback: preserve version as much as possible.
-		idW = 4
-		maxVerW := innerW - prefixW - gap - idW
-		if maxVerW < 0 {
-			maxVerW = 0
-		}
-		if curVerW > maxVerW {
-			verBadge = TruncateDisplay(verBadge, maxVerW, "…")
-			curVerW = DisplayWidth(verBadge)
-		}
-		needVerW = curVerW
+	cols := computeInstalledColumns(innerW, baseVerW, curVerW)
+	if curVerW > cols.verW {
+		verBadge = TruncateDisplay(verBadge, cols.verW, "…")
+		curVerW = DisplayWidth(verBadge)
 	}
 
 	verCell = verBadge
-	if curVerW < needVerW {
-		verCell += strings.Repeat(" ", needVerW-curVerW)
+	if curVerW < cols.verW {
+		verCell += strings.Repeat(" ", cols.verW-curVerW)
 	}
-	head = prefix + PadDisplay(item.Record.RecID, idW) + strings.Repeat(" ", gap)
+	sep := strings.Repeat(" ", cols.gap)
+	if cols.scopeW > 0 {
+		scope := SanitizeText(item.Record.Scope)
+		if scope == "" {
+			scope = "-"
+		}
+		head = prefix + PadDisplay(item.Record.RecID, cols.idW) + sep + PadDisplay(scope, cols.scopeW) + sep
+		return head, verCell
+	}
+	head = prefix + PadDisplay(item.Record.RecID, cols.idW) + sep
 	return head, verCell
 }
 
