@@ -167,12 +167,13 @@ type TxModalState struct {
 
 // ConfirmModalState holds the Transaction Summary confirmation modal data.
 type ConfirmModalState struct {
-	Title         string
-	Lines         []string
-	ToggleEnabled bool
-	ToggleChecked bool
-	ToggleLabel   string
-	ToggleHint    string
+	Title               string
+	Lines               []string
+	ToggleEnabled       bool
+	ToggleChecked       bool
+	ToggleIsDestructive bool
+	ToggleLabel         string
+	ToggleHint          string
 }
 
 // ViewModel is the read-only snapshot rendered by ui.Render without mutating application state.
@@ -724,7 +725,7 @@ func renderFooter(screen tcell.Screen, box Box, vm *ViewModel, theme Theme) {
 	case TabCatalogs:
 		menu = " [Space]선택 [Enter]설치옵션 [a]전체 [/]검색 [r]갱신 [Shift+←→]폭 [?]도움말 [q]종료"
 	case TabComponents:
-		menu = " [f]유형 [/]검색 [Space]선택 [i]설치 [r]갱신 [Shift+←→]폭 [?]도움말 [q]종료"
+		menu = " [f]유형 [/]검색 [Space]선택 [t]범위 [i]설치 [r]갱신 [Shift+←→]폭 [?]도움말 [q]종료"
 	case TabMaintenance:
 		menu = " [Enter]실행 [r]캐시 [p]미리보기 [b]보정 [m]업데이트 [Shift+←→]폭 [?]도움말 [q]종료"
 	}

@@ -772,6 +772,91 @@ func TestAppSudoPromptModalRetrySuccessAndCancel(t *testing.T) {
 	stopApp()
 }
 
+func TestAppComponentScopeToggleAndHangulSyllableQuit(t *testing.T) {
+	application, sim, cleanup := setupTestApp(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- application.Run(ctx)
+	}()
+	stopped := false
+	stopApp := func() {
+		if !stopped {
+			stopped = true
+			cancel()
+			if err := <-doneCh; err != nil {
+				t.Errorf("App.Run returned error: %v", err)
+			}
+		}
+	}
+	defer stopApp()
+
+	waitUntil(t, 2*time.Second, "initial load completes", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return !application.state.loadingProgress.Active
+	})
+
+	// Switch to Components tab and verify [t] toggles target scope before opening confirm modal.
+	sim.InjectKey(tcell.KeyRune, '3', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "components tab active", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeTab == ui.TabComponents
+	})
+	sim.InjectKey(tcell.KeyRune, 't', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "components tab toggles scope to global", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.txModal.TargetScope == "global"
+	})
+
+	// Open component install confirm modal -> toggle back to local with [Space], then global with [t].
+	sim.InjectKey(tcell.KeyRune, 'i', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "component confirm modal open with global toggle", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalConfirm &&
+			application.state.confirmModal.ToggleEnabled &&
+			application.state.confirmModal.ToggleChecked &&
+			strings.Contains(strings.Join(application.state.confirmModal.Lines, "\n"), "설치경로 : global")
+	})
+
+	sim.InjectKey(tcell.KeyRune, ' ', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "confirm modal toggles scope to local via Space", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.txModal.TargetScope == "local" &&
+			!application.state.confirmModal.ToggleChecked &&
+			strings.Contains(strings.Join(application.state.confirmModal.Lines, "\n"), "설치경로 : local")
+	})
+
+	sim.InjectKey(tcell.KeyRune, 't', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "confirm modal toggles scope to global via t", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.txModal.TargetScope == "global" &&
+			application.state.confirmModal.ToggleChecked &&
+			strings.Contains(strings.Join(application.state.confirmModal.Lines, "\n"), "설치경로 : global")
+	})
+
+	sim.InjectKey(tcell.KeyEscape, 0, tcell.ModNone)
+	waitUntil(t, 1*time.Second, "confirm modal closed", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.activeModal == ui.ModalNone
+	})
+
+	// Precomposed Hangul syllable '뵤' ('ㅂ'->q + 'ㅛ'->y) opens quit modal and immediately confirms quit.
+	sim.InjectKey(tcell.KeyRune, '뵤', tcell.ModNone)
+	stopped = true
+	if err := <-doneCh; err != nil {
+		t.Fatalf("expected clean exit via Hangul syllable '뵤', got error: %v", err)
+	}
+}
+
 func TestAppSudoPromptSkippedWhenCached(t *testing.T) {
 	application, sim, cleanup := setupTestApp(t)
 	defer cleanup()
