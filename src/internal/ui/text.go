@@ -83,6 +83,80 @@ func takeDisplayWidth(s string, maxW int) string {
 	return out.String()
 }
 
+// WrapDisplayLines wraps s into one or more lines whose terminal cell width never exceeds maxW.
+// Continuation lines are indented by 2 spaces when maxW allows so wrapped metadata stays readable.
+func WrapDisplayLines(s string, maxW int) []string {
+	clean := SanitizeText(s)
+	if maxW <= 0 || clean == "" || DisplayWidth(clean) <= maxW {
+		return []string{clean}
+	}
+
+	const contIndent = "  "
+	indentW := DisplayWidth(contIndent)
+	if maxW <= indentW+4 {
+		indentW = 0
+	}
+
+	var result []string
+	remaining := clean
+	first := true
+	for len(remaining) > 0 {
+		limit := maxW
+		prefix := ""
+		if !first && indentW > 0 {
+			prefix = contIndent
+			limit = maxW - indentW
+		}
+		if DisplayWidth(remaining) <= limit {
+			result = append(result, prefix+remaining)
+			break
+		}
+
+		// Collect graphemes up to limit and remember the last clean break point.
+		var cur strings.Builder
+		used := 0
+		lastBreakByte := -1
+		bytePos := 0
+		g := uniseg.NewGraphemes(remaining)
+		for g.Next() {
+			seg := g.Str()
+			cw := g.Width()
+			if used+cw > limit {
+				break
+			}
+			cur.WriteString(seg)
+			used += cw
+			bytePos += len(seg)
+			if seg == " " || seg == "," || seg == "|" {
+				lastBreakByte = bytePos
+			}
+		}
+
+		splitAt := bytePos
+		if lastBreakByte > 0 && lastBreakByte*2 >= bytePos {
+			splitAt = lastBreakByte
+		}
+		if splitAt <= 0 {
+			// Single wide grapheme wider than limit: force progress by taking 1 grapheme.
+			g2 := uniseg.NewGraphemes(remaining)
+			if g2.Next() {
+				splitAt = len(g2.Str())
+			} else {
+				break
+			}
+		}
+
+		chunk := strings.TrimRight(remaining[:splitAt], " ")
+		result = append(result, prefix+chunk)
+		remaining = strings.TrimLeft(remaining[splitAt:], " ")
+		first = false
+	}
+	if len(result) == 0 {
+		return []string{""}
+	}
+	return result
+}
+
 // DrawText renders s at (x, y) within maxW cells without overflowing into adjacent columns.
 func DrawText(screen tcell.Screen, x, y, maxW int, s string, style tcell.Style) {
 	if maxW <= 0 {

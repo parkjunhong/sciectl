@@ -309,7 +309,7 @@ func (e *Engine) installScriptTool(ctx context.Context, canonID, resolvedRef, ta
 	binDir := e.cfg.LocalBinDir()
 	useSudo := false
 	if targetScope == "global" {
-		binDir = "/usr/local/bin"
+		binDir = e.resolveGlobalBinDir()
 		useSudo = !canWriteDir(binDir)
 	}
 	destBin := filepath.Join(binDir, targetCmd)
@@ -365,8 +365,13 @@ func (e *Engine) installScriptTool(ctx context.Context, canonID, resolvedRef, ta
 	// Optional .purge declaration (persisted in local .meta for offline removal & version-skew safety)
 	purgeSpec := e.FetchPurgeSpec(ctx, resolvedRef)
 
+	secureLink := ""
+	if targetScope == "global" {
+		secureLink = e.ensureGlobalSecurePathSymlink(ctx, destBin, targetCmd)
+	}
+
 	prevMeta := manifest.ParseMetaFile(filepath.Join(e.store.ToolsDir(targetScope), targetCmd+".meta"))
-	extraFiles := manifest.MergeTrackedItems(":", prevMeta["EXTRA_FILES"], strings.Join(tracked.Files, ":"))
+	extraFiles := manifest.MergeTrackedItems(":", prevMeta["EXTRA_FILES"], strings.Join(tracked.Files, ":"), secureLink)
 	extraDirs := manifest.MergeTrackedItems(":", prevMeta["EXTRA_DIRS"], strings.Join(tracked.Dirs, ":"))
 	shellBlocks := manifest.MergeTrackedItems(";", prevMeta["SHELL_BLOCKS"], strings.Join(tracked.ShellBlocks, ";"))
 
@@ -411,7 +416,7 @@ func (e *Engine) installReleaseTool(ctx context.Context, canonID string, spec *r
 	binDir := e.cfg.LocalBinDir()
 	useSudo := false
 	if targetScope == "global" {
-		binDir = "/usr/local/bin"
+		binDir = e.resolveGlobalBinDir()
 		useSudo = !canWriteDir(binDir)
 	}
 	destBin := filepath.Join(binDir, spec.ToolName)
@@ -421,6 +426,14 @@ func (e *Engine) installReleaseTool(ctx context.Context, canonID string, spec *r
 	if !forceOverwrite && !manifest.IsLegacyScriptInstall(destBin, prevMeta) {
 		if prevMeta["SOURCE_TYPE"] == "release" && prevMeta["VERSION"] != "" && !manifest.IsNewerVersion(prevMeta["VERSION"], tag) {
 			if _, statErr := os.Stat(destBin); statErr == nil {
+				if targetScope == "global" {
+					if linkPath := e.ensureGlobalSecurePathSymlink(ctx, destBin, spec.ToolName); linkPath != "" && !strings.Contains(prevMeta["EXTRA_FILES"], linkPath) {
+						mergedExtra := manifest.MergeTrackedItems(":", prevMeta["EXTRA_FILES"], linkPath)
+						if saveErr := e.saveExistingToolWithExtraFiles(ctx, canonID, spec.ToolName, targetScope, prevMeta, destBin, mergedExtra); saveErr != nil {
+							e.eprintf(" - [⚠️] 매니페스트 EXTRA_FILES 갱신 경고: %v\n", saveErr)
+						}
+					}
+				}
 				e.printf(" - '%s' 외부 릴리스 도구가 이미 최신 버전입니다 (%s).\n", spec.ToolName, tag)
 				return nil
 			}
@@ -519,8 +532,13 @@ func (e *Engine) installReleaseTool(ctx context.Context, canonID string, spec *r
 		}
 	}
 
+	secureLink := ""
+	if targetScope == "global" {
+		secureLink = e.ensureGlobalSecurePathSymlink(ctx, destBin, spec.ToolName)
+	}
+
 	purgeSpec := resolveReleasePurgeSpec(spec)
-	extraFiles := manifest.MergeTrackedItems(":", prevMeta["EXTRA_FILES"], strings.Join(tracked.Files, ":"))
+	extraFiles := manifest.MergeTrackedItems(":", prevMeta["EXTRA_FILES"], strings.Join(tracked.Files, ":"), secureLink)
 	extraDirs := manifest.MergeTrackedItems(":", prevMeta["EXTRA_DIRS"], strings.Join(tracked.Dirs, ":"))
 	shellBlocks := manifest.MergeTrackedItems(";", prevMeta["SHELL_BLOCKS"], strings.Join(tracked.ShellBlocks, ";"))
 
@@ -613,6 +631,145 @@ func canWriteDir(dir string) bool {
 		return false
 	}
 	return os.Remove(name) == nil
+}
+
+func (e *Engine) resolveGlobalBinDir() string {
+	if strings.TrimSpace(e.globalBinDir) != "" {
+		return e.globalBinDir
+	}
+	return "/usr/local/bin"
+}
+
+func (e *Engine) resolveSecurePathLinkDir() string {
+	if strings.TrimSpace(e.securePathLinkDir) != "" {
+		return e.securePathLinkDir
+	}
+	return "/usr/bin"
+}
+
+// detectSudoSecurePath returns the effective PATH used under sudo (including sudoers.d overrides).
+func (e *Engine) detectSudoSecurePath(ctx context.Context) (string, bool) {
+	if e.securePathResolver != nil {
+		return e.securePathResolver(ctx)
+	}
+	out, err := manifest.SudoCommandContext(ctx, "sh", "-c", `printf '%s' "$PATH"`).Output()
+	if err == nil {
+		if sp := strings.TrimSpace(string(out)); sp != "" {
+			return sp, true
+		}
+	}
+	// Fallback: inspect /etc/sudoers if readable by current user.
+	if data, rErr := os.ReadFile("/etc/sudoers"); rErr == nil {
+		if sp, ok := parseSudoersSecurePath(string(data)); ok {
+			return sp, true
+		}
+	}
+	return "", false
+}
+
+func parseSudoersSecurePath(content string) (string, bool) {
+	found := ""
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if !strings.HasPrefix(line, "Defaults") {
+			continue
+		}
+		idx := strings.Index(line, "secure_path")
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(line[idx+len("secure_path"):])
+		rest = strings.TrimPrefix(rest, "+")
+		if !strings.HasPrefix(rest, "=") {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(rest, "="))
+		val = strings.Trim(val, `"'`)
+		if val != "" {
+			found = val
+		}
+	}
+	return found, found != ""
+}
+
+func pathContainsDir(pathEnv, targetDir string) bool {
+	want := filepath.Clean(targetDir)
+	for _, entry := range filepath.SplitList(pathEnv) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if filepath.Clean(entry) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureGlobalSecurePathSymlink checks whether sudo's secure_path includes the global install dir
+// (typically /usr/local/bin). If absent on Linux (e.g., RHEL/Rocky/Alma), it creates a symlink
+// in /usr/bin/<cmdName> pointing to destBin and returns the symlink path for EXTRA_FILES tracking.
+func (e *Engine) ensureGlobalSecurePathSymlink(ctx context.Context, destBin, cmdName string) string {
+	if e.cfg == nil || e.cfg.TargetOS != "linux" || strings.TrimSpace(destBin) == "" || strings.TrimSpace(cmdName) == "" {
+		return ""
+	}
+	securePath, ok := e.detectSudoSecurePath(ctx)
+	if !ok || pathContainsDir(securePath, filepath.Dir(destBin)) {
+		return ""
+	}
+
+	linkDir := e.resolveSecurePathLinkDir()
+	linkPath := filepath.Join(linkDir, cmdName)
+	cleanDest := filepath.Clean(destBin)
+	if filepath.Clean(linkPath) == cleanDest {
+		return ""
+	}
+
+	if info, lErr := os.Lstat(linkPath); lErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, rErr := os.Readlink(linkPath); rErr == nil && filepath.Clean(target) == cleanDest {
+				return linkPath
+			}
+		}
+		e.eprintf(" - [⚠️] '%s' 경로에 기존 파일/링크가 존재하여 sudo secure_path 심볼릭 링크 생성을 건너뜁니다.\n", linkPath)
+		return ""
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		e.eprintf(" - [⚠️] '%s' 상태 확인 실패로 심볼릭 링크 생성을 건너뜁니다: %v\n", linkPath, lErr)
+		return ""
+	}
+
+	if err := os.Symlink(cleanDest, linkPath); err != nil {
+		if sudoErr := manifest.SudoCommandContext(ctx, "ln", "-s", cleanDest, linkPath).Run(); sudoErr != nil {
+			e.eprintf(" - [⚠️] sudo secure_path 호환 심볼릭 링크 생성 실패 (%s -> %s): %v\n", linkPath, cleanDest, sudoErr)
+			return ""
+		}
+	}
+	e.printf(" - [🔗] sudo secure_path 호환 심볼릭 링크를 생성했습니다: %s -> %s\n", linkPath, cleanDest)
+	return linkPath
+}
+
+func (e *Engine) saveExistingToolWithExtraFiles(ctx context.Context, canonID, cmdName, scope string, prev map[string]string, destBin, extraFiles string) error {
+	return e.store.SaveTool(ctx, manifest.ToolMeta{
+		ToolID:         canonID,
+		CmdName:        cmdName,
+		TargetScope:    scope,
+		SourceType:     prev["SOURCE_TYPE"],
+		SourceRepo:     prev["SOURCE_REPO"],
+		Version:        prev["VERSION"],
+		BinSHA256:      prev["BIN_SHA256"],
+		BinPath:        destBin,
+		CompletionPath: prev["COMPLETION_PATH"],
+		ManPaths:       prev["MAN_PATHS"],
+		ExtraFiles:     extraFiles,
+		ExtraDirs:      prev["EXTRA_DIRS"],
+		ShellBlocks:    prev["SHELL_BLOCKS"],
+		PurgeSupported: strings.EqualFold(strings.TrimSpace(prev["PURGE_SUPPORTED"]), "true"),
+		PurgeArgs:      strings.TrimSpace(prev["PURGE_ARGS"]),
+		PurgeSummary:   strings.TrimSpace(prev["PURGE_SUMMARY"]),
+	})
 }
 
 func maxFloat(a, b float64) float64 {
