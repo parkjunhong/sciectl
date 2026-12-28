@@ -9,68 +9,177 @@ import (
 	"github.com/parkjunhong/sciectl/src/internal/config"
 )
 
+func effectiveConfirmToggles(cm ConfirmModalState) []ConfirmToggleOption {
+	if len(cm.Toggles) > 0 {
+		return cm.Toggles
+	}
+	if cm.ToggleEnabled {
+		return []ConfirmToggleOption{
+			{
+				Checked:       cm.ToggleChecked,
+				IsDestructive: cm.ToggleIsDestructive,
+				Label:         cm.ToggleLabel,
+				Hint:          cm.ToggleHint,
+			},
+		}
+	}
+	return nil
+}
+
 func renderConfirmModal(screen tcell.Screen, screenW, screenH int, vm *ViewModel, theme Theme) {
-	mw := 72
+	cm := vm.ConfirmModal
+	toggles := effectiveConfirmToggles(cm)
+
+	title := cm.Title
+	if title == "" {
+		title = "Transaction Summary 최종 확인"
+	}
+
+	footerHint := " [Enter / y] 실행 확정    [Esc / n] 취소"
+	if len(toggles) == 1 {
+		footerHint = " [Space] 옵션 토글    [Enter / y] 실행 확정    [Esc / n] 취소"
+	} else if len(toggles) > 1 {
+		footerHint = " [t]Scope [f]Force [↑↓/Space]토글   [Enter/y] 실행   [Esc/n] 취소"
+	}
+
+	// Dynamically expand modal width to fit content up to screenW - 4 (minimum 72 when screen allows).
+	desiredW := 72
+	considerW := func(s string, pad int) {
+		if w := DisplayWidth(SanitizeText(s)) + pad; w > desiredW {
+			desiredW = w
+		}
+	}
+	considerW(title, 8)
+	considerW(footerHint, 6)
+	for _, ln := range cm.Lines {
+		considerW(ln, 6)
+	}
+	for _, tg := range toggles {
+		considerW(" > [x] "+tg.Label, 6)
+		if tg.Hint != "" {
+			considerW("       "+tg.Hint, 6)
+		}
+	}
+
+	mw := desiredW
 	if mw > screenW-4 {
 		mw = screenW - 4
 	}
-	extraRows := 0
-	if vm.ConfirmModal.ToggleEnabled {
-		extraRows = 3
+	if mw < 24 || screenH < 8 {
+		return
 	}
-	mh := len(vm.ConfirmModal.Lines) + 6 + extraRows
+	innerW := mw - 4
+	if innerW < 10 {
+		return
+	}
+
+	// Wrap body lines so no content is truncated even on narrow terminals or long item lists.
+	wrapped := make([]string, 0, len(cm.Lines))
+	for _, ln := range cm.Lines {
+		wrapped = append(wrapped, WrapDisplayLines(ln, innerW)...)
+	}
+
+	toggleRows := 0
+	if len(toggles) > 0 {
+		toggleRows = 1 // separator line
+		for _, tg := range toggles {
+			toggleRows++ // label line
+			if tg.Hint != "" {
+				toggleRows++
+			}
+		}
+	}
+
+	// Top border + top pad (2) + body + bottom gap (1) + toggles + footer (1) + bottom border (1)
+	mh := len(wrapped) + 5 + toggleRows
 	if mh < 10 {
 		mh = 10
 	}
 	if mh > screenH-2 {
 		mh = screenH - 2
 	}
-	if mw < 24 || mh < 6 {
+	if mh < 6 {
 		return
 	}
 	mx := (screenW - mw) / 2
 	my := (screenH - mh) / 2
 
-	title := vm.ConfirmModal.Title
-	if title == "" {
-		title = "Transaction Summary 최종 확인"
-	}
 	FillRect(screen, mx, my, mw, mh, theme.ModalBg)
 	DrawBox(screen, mx, my, mw, mh, title, theme.BorderActive, theme.ModalTitle)
 
 	innerX := mx + 2
-	innerW := mw - 4
-	maxLines := mh - 4 - extraRows
+	footerY := my + mh - 2
+	maxLines := mh - 5 - toggleRows
 	if maxLines < 1 {
 		maxLines = 1
 	}
-	for i := 0; i < maxLines && i < len(vm.ConfirmModal.Lines); i++ {
-		DrawText(screen, innerX, my+2+i, innerW, vm.ConfirmModal.Lines[i], theme.ModalBg)
+
+	maxScroll := len(wrapped) - maxLines
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	start := cm.ScrollOffset
+	if start < 0 {
+		start = 0
+	}
+	if start > maxScroll {
+		start = maxScroll
 	}
 
-	footerY := my + mh - 2
-	if vm.ConfirmModal.ToggleEnabled {
-		mark := "[ ]"
-		st := theme.SectionTitle
-		if vm.ConfirmModal.ToggleChecked {
-			mark = "[x]"
-			if vm.ConfirmModal.ToggleIsDestructive {
-				st = theme.BadgeError
-			} else {
-				st = theme.BadgeUpdate
+	for i := 0; i < maxLines && start+i < len(wrapped); i++ {
+		DrawText(screen, innerX, my+2+i, innerW, wrapped[start+i], theme.ModalBg)
+	}
+
+	if maxScroll > 0 {
+		scrollBadge := fmt.Sprintf(" [%d-%d/%d PgUp/PgDn] ", start+1, minInt(start+maxLines, len(wrapped)), len(wrapped))
+		bw := DisplayWidth(scrollBadge)
+		if bw < mw-4 {
+			DrawText(screen, mx+mw-bw-2, my, bw, scrollBadge, theme.Muted)
+		}
+	}
+
+	if len(toggles) > 0 {
+		curY := footerY - toggleRows
+		DrawText(screen, innerX, curY, innerW, strings.Repeat("─", innerW), theme.Border)
+		curY++
+		focused := cm.FocusedToggle
+		if focused < 0 {
+			focused = 0
+		}
+		if focused >= len(toggles) {
+			focused = len(toggles) - 1
+		}
+		for idx, tg := range toggles {
+			mark := "[ ]"
+			st := theme.SectionTitle
+			if tg.Checked {
+				mark = "[x]"
+				if tg.IsDestructive {
+					st = theme.BadgeError
+				} else {
+					st = theme.BadgeUpdate
+				}
+			}
+			prefix := " "
+			if len(toggles) > 1 {
+				if idx == focused {
+					prefix = "▸"
+					st = theme.RowSelected
+					FillRect(screen, innerX, curY, innerW, 1, st)
+				} else {
+					prefix = " "
+				}
+			}
+			DrawText(screen, innerX, curY, innerW, fmt.Sprintf("%s%s %s", prefix, mark, tg.Label), st)
+			curY++
+			if tg.Hint != "" {
+				DrawText(screen, innerX, curY, innerW, "     "+tg.Hint, theme.Muted)
+				curY++
 			}
 		}
-		toggleY := footerY - 3
-		DrawText(screen, innerX, toggleY, innerW, strings.Repeat("─", innerW), theme.Border)
-		DrawText(screen, innerX, toggleY+1, innerW, fmt.Sprintf(" %s %s", mark, vm.ConfirmModal.ToggleLabel), st)
-		if vm.ConfirmModal.ToggleHint != "" {
-			DrawText(screen, innerX, toggleY+2, innerW, "     "+vm.ConfirmModal.ToggleHint, theme.Muted)
-		}
-		DrawText(screen, innerX, footerY, innerW, " [Space] 옵션 토글    [Enter / y] 실행 확정    [Esc / n] 취소", theme.BadgeUpdate)
-		return
 	}
 
-	DrawText(screen, innerX, footerY, innerW, " [Enter / y] 실행 확정    [Esc / n] 취소", theme.BadgeUpdate)
+	DrawText(screen, innerX, footerY, innerW, footerHint, theme.BadgeUpdate)
 }
 
 func renderQuitModal(screen tcell.Screen, screenW, screenH int, theme Theme) {

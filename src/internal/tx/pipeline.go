@@ -67,6 +67,11 @@ type Engine struct {
 	executedFlags  map[string]bool
 	verifiedDeps   map[string]bool
 	manifestSynced bool
+
+	// Optional overrides used by unit tests to simulate sudo secure_path and target bin dirs.
+	securePathResolver func(ctx context.Context) (string, bool)
+	securePathLinkDir  string
+	globalBinDir       string
 }
 
 // NewEngine creates a transaction Engine wired to the core domain components.

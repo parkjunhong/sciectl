@@ -719,3 +719,59 @@ func TestSudoPromptModalAndProgressWarningRendering(t *testing.T) {
 		t.Fatalf("did not expect plain green checkmark when WarningCount > 0:\n%s", warnText)
 	}
 }
+
+func TestConfirmModalDynamicWidthWrapAndMultiToggle(t *testing.T) {
+	sim := tcell.NewSimulationScreen("UTF-8")
+	if err := sim.Init(); err != nil {
+		t.Fatalf("sim.Init failed: %v", err)
+	}
+	defer sim.Fini()
+
+	theme := DefaultTheme()
+	summaryLine := "설치경로 : local | 사용자 : parkjunhong | Dry-Run : false | Force : false"
+	vm := &ViewModel{
+		Version:     "v1.2.0",
+		Hostname:    "ubuntu",
+		Now:         time.Now(),
+		SplitRatio:  0.52,
+		ActiveTab:   TabComponents,
+		ActiveModal: ModalConfirm,
+		ConfirmModal: ConfirmModalState{
+			Title:         "컴포넌트 설치 최종 확인",
+			Lines:         []string{"카탈로그 : 없음", summaryLine, "", "6. CLI 도구 (1) : defguard/defguard-versions"},
+			FocusedToggle: 1,
+			Toggles: []ConfirmToggleOption{
+				{Key: "scope", Checked: false, Label: "전역 설치 (--target global: /usr/local/bin) [현재: local]"},
+				{Key: "force", Checked: true, Label: "강제 덮어쓰기 (--force) [현재: true]"},
+			},
+		},
+	}
+
+	// 1. Wide terminal (110x32): modal expands dynamically so Force : false is NOT truncated.
+	sim.SetSize(110, 32)
+	Render(sim, vm, theme)
+	var dump strings.Builder
+	for r := 0; r < 32; r++ {
+		dump.WriteString(readRowText(sim, r))
+		dump.WriteByte('\n')
+	}
+	wideText := dump.String()
+	for _, want := range []string{"Force : false", "[x] 강제 덮어쓰기 (--force)", "[t]Scope [f]Force"} {
+		if !strings.Contains(wideText, want) {
+			t.Fatalf("expected %q in dynamically widened confirm modal, got:\n%s", want, wideText)
+		}
+	}
+
+	// 2. Narrow terminal (60x28): summary wraps cleanly across lines without ellipsis truncation.
+	sim.SetSize(60, 28)
+	Render(sim, vm, theme)
+	dump.Reset()
+	for r := 0; r < 28; r++ {
+		dump.WriteString(readRowText(sim, r))
+		dump.WriteByte('\n')
+	}
+	narrowText := dump.String()
+	if !strings.Contains(narrowText, "Force : false") {
+		t.Fatalf("expected wrapped 'Force : false' preserved on 60-col terminal, got:\n%s", narrowText)
+	}
+}

@@ -165,6 +165,15 @@ type TxModalState struct {
 	EditingUser    bool
 }
 
+// ConfirmToggleOption represents one toggleable boolean option displayed inside ModalConfirm.
+type ConfirmToggleOption struct {
+	Key           string
+	Checked       bool
+	IsDestructive bool
+	Label         string
+	Hint          string
+}
+
 // ConfirmModalState holds the Transaction Summary confirmation modal data.
 type ConfirmModalState struct {
 	Title               string
@@ -174,6 +183,9 @@ type ConfirmModalState struct {
 	ToggleIsDestructive bool
 	ToggleLabel         string
 	ToggleHint          string
+	Toggles             []ConfirmToggleOption
+	FocusedToggle       int
+	ScrollOffset        int
 }
 
 // ViewModel is the read-only snapshot rendered by ui.Render without mutating application state.
