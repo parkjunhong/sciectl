@@ -40,7 +40,6 @@ type App struct {
 	state       *State
 	theme       ui.Theme
 	screen      tcell.Screen
-	imeGuard    *input.IMEGuard
 	layoutMu    sync.RWMutex
 	lastLayout  ui.Layout
 	redrawCh    chan struct{}
@@ -59,10 +58,6 @@ func New(cfg *config.RuntimeConfig, eng *tx.Engine, updater *selfupdate.Updater,
 	if opts.Stdout == nil {
 		opts.Stdout = os.Stdout
 	}
-	var guard *input.IMEGuard
-	if opts.Screen == nil && cfg != nil {
-		guard = input.NewIMEGuard(cfg.TargetOS)
-	}
 	return &App{
 		cfg:         cfg,
 		engine:      eng,
@@ -70,7 +65,6 @@ func New(cfg *config.RuntimeConfig, eng *tx.Engine, updater *selfupdate.Updater,
 		opts:        opts,
 		state:       newState(cfg, opts.InitialTab),
 		theme:       ui.DefaultTheme(),
-		imeGuard:    guard,
 		redrawCh:    make(chan struct{}, 1),
 	}
 }
@@ -105,11 +99,6 @@ func (a *App) Run(parentCtx context.Context) error {
 	screen.SetStyle(a.theme.Base)
 	screen.EnableMouse()
 	screen.Clear()
-
-	if a.imeGuard != nil {
-		a.imeGuard.ForceASCII()
-		defer a.imeGuard.Restore()
-	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -333,17 +322,40 @@ func (a *App) handleKey(ctx context.Context, ev *tcell.EventKey) bool {
 	a.state.mu.RLock()
 	modal := a.state.activeModal
 	searching := a.state.searchActive
+	editingUser := modal == ui.ModalTxOptions && a.state.txModal.EditingUser
 	a.state.mu.RUnlock()
 
-	if modal != ui.ModalNone {
-		return a.handleModalKey(ctx, modal, ev)
+	// Preserve raw UTF-8/ASCII text input for interactive text fields.
+	if modal == ui.ModalSudoPrompt || editingUser {
+		return a.handleRawModalInput(ctx, modal, ev)
 	}
-	if searching {
+	if modal == ui.ModalNone && searching {
 		return a.handleSearchKey(ctx, ev)
 	}
 
-	kr := input.MapKey(ev)
-	switch kr.Action {
+	for _, kr := range input.MapKeySequence(ev) {
+		a.state.mu.RLock()
+		curModal := a.state.activeModal
+		curSearching := a.state.searchActive
+		a.state.mu.RUnlock()
+		if curModal != ui.ModalNone {
+			if a.handleModalAction(ctx, curModal, kr.Action, ev) {
+				return true
+			}
+			continue
+		}
+		if curSearching {
+			return false
+		}
+		if a.handleMainAction(ctx, kr.Action) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) handleMainAction(ctx context.Context, action input.Action) bool {
+	switch action {
 	case input.ActionInterrupt:
 		return true
 	case input.ActionQuit:
@@ -394,9 +406,6 @@ func (a *App) handleKey(ctx context.Context, ev *tcell.EventKey) bool {
 	case input.ActionScrollPreviewDown:
 		a.scrollPreview(3)
 	case input.ActionSearchStart:
-		if a.imeGuard != nil {
-			a.imeGuard.Restore()
-		}
 		a.state.mu.Lock()
 		a.state.searchActive = true
 		a.state.mu.Unlock()
@@ -406,7 +415,7 @@ func (a *App) handleKey(ctx context.Context, ev *tcell.EventKey) bool {
 		a.state.statusMessage = ""
 		a.state.mu.Unlock()
 	default:
-		a.handleTabAction(ctx, kr.Action)
+		a.handleTabAction(ctx, action)
 	}
 	return false
 }
@@ -418,16 +427,10 @@ func (a *App) handleSearchKey(ctx context.Context, ev *tcell.EventKey) bool {
 		a.state.searchActive = false
 		a.state.searchQuery = ""
 		a.state.mu.Unlock()
-		if a.imeGuard != nil {
-			a.imeGuard.ForceASCII()
-		}
 	case tcell.KeyEnter:
 		a.state.mu.Lock()
 		a.state.searchActive = false
 		a.state.mu.Unlock()
-		if a.imeGuard != nil {
-			a.imeGuard.ForceASCII()
-		}
 		a.onCursorChanged(ctx)
 	case tcell.KeyBackspace, tcell.KeyBackspace2:
 		a.state.mu.Lock()
@@ -444,13 +447,66 @@ func (a *App) handleSearchKey(ctx context.Context, ev *tcell.EventKey) bool {
 	return false
 }
 
-func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.EventKey) bool {
+func (a *App) handleRawModalInput(ctx context.Context, modal ui.ModalKind, ev *tcell.EventKey) bool {
+	if modal == ui.ModalTxOptions {
+		switch ev.Key() {
+		case tcell.KeyEnter, tcell.KeyEscape:
+			a.state.mu.Lock()
+			a.state.txModal.EditingUser = false
+			a.state.mu.Unlock()
+		case tcell.KeyBackspace, tcell.KeyBackspace2:
+			a.state.mu.Lock()
+			runes := []rune(a.state.txModal.TargetUser)
+			if len(runes) > 0 {
+				a.state.txModal.TargetUser = string(runes[:len(runes)-1])
+			}
+			a.state.mu.Unlock()
+		case tcell.KeyRune:
+			a.state.mu.Lock()
+			a.state.txModal.TargetUser += string(ev.Rune())
+			a.state.mu.Unlock()
+		}
+		return false
+	}
+
+	if modal == ui.ModalSudoPrompt {
+		a.state.mu.RLock()
+		verifying := a.state.sudoModal.Verifying
+		a.state.mu.RUnlock()
+
+		if ev.Key() == tcell.KeyEscape {
+			a.cancelSudoPrompt()
+			return false
+		}
+		if verifying {
+			return false
+		}
+		switch ev.Key() {
+		case tcell.KeyEnter:
+			a.submitSudoPassword(ctx)
+		case tcell.KeyBackspace, tcell.KeyBackspace2:
+			a.state.mu.Lock()
+			if n := len(a.state.sudoPassword); n > 0 {
+				a.state.sudoPassword[n-1] = 0
+				a.state.sudoPassword = a.state.sudoPassword[:n-1]
+			}
+			a.state.mu.Unlock()
+		case tcell.KeyRune:
+			a.state.mu.Lock()
+			a.state.sudoPassword = append(a.state.sudoPassword, ev.Rune())
+			a.state.mu.Unlock()
+		}
+		return false
+	}
+	return false
+}
+
+func (a *App) handleModalAction(ctx context.Context, modal ui.ModalKind, action input.Action, ev *tcell.EventKey) bool {
 	if modal == ui.ModalQuit {
-		kr := input.MapKey(ev)
-		if kr.Action == input.ActionConfirm {
+		if action == input.ActionConfirm {
 			return true
 		}
-		if kr.Action == input.ActionCancel || kr.Action == input.ActionQuit {
+		if action == input.ActionCancel || action == input.ActionQuit {
 			a.state.mu.Lock()
 			a.state.activeModal = ui.ModalNone
 			a.state.mu.Unlock()
@@ -459,8 +515,7 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 	}
 
 	if modal == ui.ModalIssues {
-		kr := input.MapKey(ev)
-		switch kr.Action {
+		switch action {
 		case input.ActionCopy:
 			a.screen.SetClipboard([]byte(issuesURL))
 			a.setStatus("Issues URL이 클립보드에 복사되었습니다: " + issuesURL)
@@ -473,8 +528,7 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 	}
 
 	if modal == ui.ModalHelp {
-		kr := input.MapKey(ev)
-		if kr.Action == input.ActionCancel || kr.Action == input.ActionHelp || kr.Action == input.ActionQuit || ev.Key() == tcell.KeyEnter {
+		if action == input.ActionCancel || action == input.ActionHelp || action == input.ActionQuit || (ev != nil && ev.Key() == tcell.KeyEnter) {
 			a.state.mu.Lock()
 			a.state.activeModal = ui.ModalNone
 			a.state.mu.Unlock()
@@ -483,8 +537,7 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 	}
 
 	if modal == ui.ModalProgress {
-		kr := input.MapKey(ev)
-		switch kr.Action {
+		switch action {
 		case input.ActionMoveUp:
 			a.scrollProgressModal(-1)
 		case input.ActionMoveDown:
@@ -524,35 +577,7 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 	}
 
 	if modal == ui.ModalTxOptions {
-		a.state.mu.Lock()
-		editing := a.state.txModal.EditingUser
-		a.state.mu.Unlock()
-		if editing {
-			switch ev.Key() {
-			case tcell.KeyEnter, tcell.KeyEscape:
-				a.state.mu.Lock()
-				a.state.txModal.EditingUser = false
-				a.state.mu.Unlock()
-				if a.imeGuard != nil {
-					a.imeGuard.ForceASCII()
-				}
-			case tcell.KeyBackspace, tcell.KeyBackspace2:
-				a.state.mu.Lock()
-				runes := []rune(a.state.txModal.TargetUser)
-				if len(runes) > 0 {
-					a.state.txModal.TargetUser = string(runes[:len(runes)-1])
-				}
-				a.state.mu.Unlock()
-			case tcell.KeyRune:
-				a.state.mu.Lock()
-				a.state.txModal.TargetUser += string(ev.Rune())
-				a.state.mu.Unlock()
-			}
-			return false
-		}
-
-		kr := input.MapKey(ev)
-		switch kr.Action {
+		switch action {
 		case input.ActionCancel:
 			a.state.mu.Lock()
 			a.state.activeModal = ui.ModalNone
@@ -583,9 +608,6 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 				}
 			case row == 9:
 				a.state.txModal.EditingUser = true
-				if a.imeGuard != nil {
-					a.imeGuard.Restore()
-				}
 			case row == 10:
 				a.state.txModal.DryRun = !a.state.txModal.DryRun
 			case row == 11:
@@ -608,43 +630,20 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 		return false
 	}
 
-	if modal == ui.ModalSudoPrompt {
-		a.state.mu.RLock()
-		verifying := a.state.sudoModal.Verifying
-		a.state.mu.RUnlock()
-
-		if ev.Key() == tcell.KeyEscape {
-			a.cancelSudoPrompt()
-			return false
-		}
-		if verifying {
-			return false
-		}
-		switch ev.Key() {
-		case tcell.KeyEnter:
-			a.submitSudoPassword(ctx)
-		case tcell.KeyBackspace, tcell.KeyBackspace2:
-			a.state.mu.Lock()
-			if n := len(a.state.sudoPassword); n > 0 {
-				a.state.sudoPassword[n-1] = 0
-				a.state.sudoPassword = a.state.sudoPassword[:n-1]
-			}
-			a.state.mu.Unlock()
-		case tcell.KeyRune:
-			a.state.mu.Lock()
-			a.state.sudoPassword = append(a.state.sudoPassword, ev.Rune())
-			a.state.mu.Unlock()
-		}
-		return false
-	}
-
 	if modal == ui.ModalConfirm {
-		kr := input.MapKey(ev)
-		switch kr.Action {
+		switch action {
 		case input.ActionToggleSelect:
 			a.state.mu.Lock()
-			if a.state.confirmModal.ToggleEnabled {
+			if a.state.pendingKind == pendingComponentInstall && a.state.confirmModal.ToggleEnabled {
+				a.toggleComponentInstallScopeLocked()
+			} else if a.state.confirmModal.ToggleEnabled {
 				a.state.confirmModal.ToggleChecked = !a.state.confirmModal.ToggleChecked
+			}
+			a.state.mu.Unlock()
+		case input.ActionToggleScope:
+			a.state.mu.Lock()
+			if a.state.pendingKind == pendingComponentInstall {
+				a.toggleComponentInstallScopeLocked()
 			}
 			a.state.mu.Unlock()
 		case input.ActionCancel:
@@ -660,6 +659,35 @@ func (a *App) handleModalKey(ctx context.Context, modal ui.ModalKind, ev *tcell.
 	}
 
 	return false
+}
+
+func (a *App) toggleComponentInstallScopeLocked() {
+	if a.state.txModal.TargetScope == "global" {
+		a.state.txModal.TargetScope = "local"
+	} else {
+		a.state.txModal.TargetScope = "global"
+	}
+	a.applyComponentConfirmModalLocked()
+}
+
+func (a *App) applyComponentConfirmModalLocked() {
+	scope := a.state.txModal.TargetScope
+	if scope != "global" {
+		scope = "local"
+	}
+	var lines []string
+	if a.state.pendingPlan != nil {
+		lines = formatSummaryLines(a.state.pendingPlan, a.state.txModal)
+	}
+	a.state.confirmModal = ui.ConfirmModalState{
+		Title:               "컴포넌트 설치 최종 확인",
+		Lines:               lines,
+		ToggleEnabled:       true,
+		ToggleChecked:       scope == "global",
+		ToggleIsDestructive: false,
+		ToggleLabel:         fmt.Sprintf("전역 설치 (--target global: /usr/local/bin) [현재: %s]", scope),
+		ToggleHint:          "체크 해제 시 local(~/.local/bin)에 설치합니다. ([Space/t] 전환)",
+	}
 }
 
 func (a *App) scrollProgressModal(delta int) {
@@ -900,6 +928,7 @@ func (a *App) handleInstalledAction(ctx context.Context, action input.Action) {
 			}
 			cm.ToggleEnabled = true
 			cm.ToggleChecked = false
+			cm.ToggleIsDestructive = true
 			cm.ToggleLabel = "도구 자체 생성 데이터/설정도 함께 삭제 (--purge)"
 			cm.ToggleHint = "체크 해제 시 바이너리만 제거하고 사용자 데이터는 보존됩니다."
 		}
@@ -1000,6 +1029,21 @@ func (a *App) handleComponentsAction(ctx context.Context, action input.Action) {
 			a.state.compChecked[key] = !a.state.compChecked[key]
 		}
 		a.state.mu.Unlock()
+	case input.ActionToggleScope:
+		a.state.mu.Lock()
+		if a.state.txModal.TargetScope == "global" {
+			a.state.txModal.TargetScope = "local"
+		} else {
+			a.state.txModal.TargetScope = "global"
+		}
+		nextScope := a.state.txModal.TargetScope
+		a.state.mu.Unlock()
+		a.saveSettingsScope(nextScope)
+		if nextScope == "global" {
+			a.setStatus("설치 범위(Scope) 변경: global (/usr/local/bin)")
+		} else {
+			a.setStatus("설치 범위(Scope) 변경: local (~/.local/bin)")
+		}
 	case input.ActionRefresh:
 		a.loadComponentsAsync(ctx)
 	case input.ActionInstall, input.ActionConfirm:
@@ -1036,10 +1080,7 @@ func (a *App) handleComponentsAction(ctx context.Context, action input.Action) {
 		a.state.mu.Lock()
 		a.state.pendingKind = pendingComponentInstall
 		a.state.pendingPlan = plan
-		a.state.confirmModal = ui.ConfirmModalState{
-			Title: "컴포넌트 설치 최종 확인",
-			Lines: formatSummaryLines(plan, a.state.txModal),
-		}
+		a.applyComponentConfirmModalLocked()
 		a.state.activeModal = ui.ModalConfirm
 		a.state.mu.Unlock()
 	}

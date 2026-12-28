@@ -54,7 +54,11 @@ func renderConfirmModal(screen tcell.Screen, screenW, screenH int, vm *ViewModel
 		st := theme.SectionTitle
 		if vm.ConfirmModal.ToggleChecked {
 			mark = "[x]"
-			st = theme.BadgeError
+			if vm.ConfirmModal.ToggleIsDestructive {
+				st = theme.BadgeError
+			} else {
+				st = theme.BadgeUpdate
+			}
 		}
 		toggleY := footerY - 3
 		DrawText(screen, innerX, toggleY, innerW, strings.Repeat("─", innerW), theme.Border)

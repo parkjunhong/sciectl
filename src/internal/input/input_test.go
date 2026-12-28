@@ -1,8 +1,6 @@
 package input
 
 import (
-	"context"
-	"strings"
 	"testing"
 
 	"github.com/gdamore/tcell/v2"
@@ -94,120 +92,27 @@ func TestMouseHitTestTabsIssuesSplitBorderAndWheel(t *testing.T) {
 	}
 }
 
-func TestIMEGuardFcitx5SwitchAndRestore(t *testing.T) {
-	var calls []string
-	g := &IMEGuard{
-		targetOS: "linux",
-		lookPath: func(file string) (string, error) {
-			if file == "fcitx5-remote" {
-				return "/usr/bin/fcitx5-remote", nil
-			}
-			return "", context.DeadlineExceeded
-		},
-		runCmd: func(_ context.Context, name string, args ...string) (string, error) {
-			calls = append(calls, name+" "+strings.Join(args, " "))
-			if len(args) == 0 {
-				return "2", nil
-			}
-			return "", nil
-		},
+func TestNormalizeShortcutRunesAndMapKeySequence(t *testing.T) {
+	// Precomposed Hangul syllable '뵤' -> 'q', 'y' (ActionQuit, ActionConfirm)
+	seqQuitYes := MapKeySequence(tcell.NewEventKey(tcell.KeyRune, '뵤', tcell.ModNone))
+	if len(seqQuitYes) != 2 || seqQuitYes[0].Action != ActionQuit || seqQuitYes[1].Action != ActionConfirm {
+		t.Fatalf("expected '뵤' -> [ActionQuit, ActionConfirm], got %+v", seqQuitYes)
 	}
 
-	g.ForceASCII()
-	g.ForceASCII() // idempotent
-	if !g.switched {
-		t.Fatalf("expected switched=true when fcitx5 active")
-	}
-	g.Restore()
-	g.Restore() // idempotent
-
-	want := []string{
-		"/usr/bin/fcitx5-remote ",
-		"/usr/bin/fcitx5-remote -c",
-		"/usr/bin/fcitx5-remote -o",
-	}
-	if strings.Join(calls, "|") != strings.Join(want, "|") {
-		t.Fatalf("unexpected fcitx5 calls: got %v, want %v", calls, want)
-	}
-}
-
-func TestIMEGuardFcitx5InactiveNoOp(t *testing.T) {
-	var calls []string
-	g := &IMEGuard{
-		targetOS: "linux",
-		lookPath: func(file string) (string, error) {
-			if file == "fcitx5-remote" {
-				return "/usr/bin/fcitx5-remote", nil
-			}
-			return "", context.DeadlineExceeded
-		},
-		runCmd: func(_ context.Context, name string, args ...string) (string, error) {
-			calls = append(calls, name+" "+strings.Join(args, " "))
-			return "1", nil
-		},
-	}
-	g.ForceASCII()
-	g.Restore()
-	if g.switched || len(calls) != 1 {
-		t.Fatalf("expected no switch/restore when fcitx5 inactive, switched=%v calls=%v", g.switched, calls)
-	}
-}
-
-func TestIMEGuardIBusSwitchAndRestore(t *testing.T) {
-	var calls []string
-	g := &IMEGuard{
-		targetOS: "linux",
-		lookPath: func(file string) (string, error) {
-			if file == "ibus" {
-				return "/usr/bin/ibus", nil
-			}
-			return "", context.DeadlineExceeded
-		},
-		runCmd: func(_ context.Context, name string, args ...string) (string, error) {
-			calls = append(calls, name+" "+strings.Join(args, " "))
-			if len(args) == 1 && args[0] == "engine" {
-				return "hangul", nil
-			}
-			return "", nil
-		},
+	// Compound jamo 'ㅄ' -> 'q', 't' (ActionQuit, ActionToggleScope)
+	seqComp := MapKeySequence(tcell.NewEventKey(tcell.KeyRune, 'ㅄ', tcell.ModNone))
+	if len(seqComp) != 2 || seqComp[0].Action != ActionQuit || seqComp[1].Action != ActionToggleScope {
+		t.Fatalf("expected 'ㅄ' -> [ActionQuit, ActionToggleScope], got %+v", seqComp)
 	}
 
-	g.ForceASCII()
-	g.Restore()
+	// Syllable with jongseong '각' -> 'r', 'k', 'r'
+	got := string(NormalizeShortcutRunes('각'))
+	if got != "rkr" {
+		t.Fatalf("expected NormalizeShortcutRunes('각') = 'rkr', got %q", got)
+	}
 
-	want := []string{
-		"/usr/bin/ibus engine",
-		"/usr/bin/ibus engine xkb:us::eng",
-		"/usr/bin/ibus engine hangul",
-	}
-	if strings.Join(calls, "|") != strings.Join(want, "|") {
-		t.Fatalf("unexpected ibus calls: got %v, want %v", calls, want)
-	}
-}
-
-func TestIMEGuardRemoteNoDisplayAndDarwinNoOp(t *testing.T) {
-	called := false
-	for _, g := range []*IMEGuard{
-		{
-			targetOS:     "linux",
-			remoteNoDisp: true,
-			lookPath: func(string) (string, error) {
-				called = true
-				return "/usr/bin/ibus", nil
-			},
-		},
-		{
-			targetOS: "darwin",
-			lookPath: func(string) (string, error) {
-				called = true
-				return "/usr/bin/ibus", nil
-			},
-		},
-	} {
-		g.ForceASCII()
-		g.Restore()
-	}
-	if called {
-		t.Fatalf("expected no lookPath call on remote-no-display or darwin")
+	// Fullwidth space normalizes to ASCII space
+	if gotSpace := string(NormalizeShortcutRunes('\u3000')); gotSpace != " " {
+		t.Fatalf("expected fullwidth space -> ' ', got %q", gotSpace)
 	}
 }

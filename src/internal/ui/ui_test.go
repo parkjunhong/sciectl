@@ -312,10 +312,23 @@ func TestInstalledVersionNeverTruncatedAndCatalogsIDAligned(t *testing.T) {
 	}
 
 	layout := Render(sim, vm, theme)
-	listTop := layout.LeftPane.Y + 2
+	if layout.ListHeaderH != 3 {
+		t.Fatalf("expected ListHeaderH=3 with column header, got %d", layout.ListHeaderH)
+	}
+	headerRow := readRowSlice(sim, layout.LeftPane.Y+2, layout.LeftPane.X, layout.LeftPane.W)
+	for _, want := range []string{"Type", "ID", "Scope", "Version"} {
+		if !strings.Contains(headerRow, want) {
+			t.Fatalf("expected %q in installed header row, got %q", want, headerRow)
+		}
+	}
+	listTop := layout.LeftPane.Y + layout.ListHeaderH
 	row0 := readRowSlice(sim, listTop, layout.LeftPane.X, layout.LeftPane.W)
 	row1 := readRowSlice(sim, listTop+1, layout.LeftPane.X, layout.LeftPane.W)
 	row2 := readRowSlice(sim, listTop+2, layout.LeftPane.X, layout.LeftPane.W)
+
+	if !strings.Contains(row0, "local") {
+		t.Fatalf("expected scope 'local' on row 0, got %q", row0)
+	}
 
 	if !strings.Contains(row0, "2026.12.01.1") {
 		t.Fatalf("expected full version 2026.12.01.1 on row 0, got %q", row0)
@@ -436,9 +449,9 @@ func TestVersionCheckProgressVisualization(t *testing.T) {
 		t.Fatalf("expected spinner and 52%% in tab bar, got %q", tabRow)
 	}
 
-	// 3. Left pane shows 2-row inline progress banner (ListHeaderH == 4) and animated checking row.
-	if layout.ListHeaderH != 4 {
-		t.Fatalf("expected ListHeaderH=4 with active progress banner, got %d", layout.ListHeaderH)
+	// 3. Left pane shows 2-row inline progress banner + 1 column header row (ListHeaderH == 5) and animated checking row.
+	if layout.ListHeaderH != 5 {
+		t.Fatalf("expected ListHeaderH=5 with active progress banner and column header, got %d", layout.ListHeaderH)
 	}
 	bannerRow1 := readRowSlice(sim, layout.LeftPane.Y+2, layout.LeftPane.X, layout.LeftPane.W)
 	bannerRow2 := readRowSlice(sim, layout.LeftPane.Y+3, layout.LeftPane.X, layout.LeftPane.W)

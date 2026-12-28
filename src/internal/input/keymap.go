@@ -53,61 +53,43 @@ type KeyResult struct {
 	NormalizedRune rune
 }
 
-var korean2SetToASCII = map[rune]rune{
-	// Compatibility Jamo (U+3131..U+3163)
-	'ㅂ': 'q', 'ㅃ': 'Q',
-	'ㅈ': 'w', 'ㅉ': 'W',
-	'ㄷ': 'e', 'ㄸ': 'E',
-	'ㄱ': 'r', 'ㄲ': 'R',
-	'ㅅ': 't', 'ㅆ': 'T',
-	'ㅁ': 'a',
-	'ㄴ': 's',
-	'ㅇ': 'd',
-	'ㄹ': 'f',
-	'ㅎ': 'g',
-	'ㅋ': 'z',
-	'ㅌ': 'x',
-	'ㅊ': 'c',
-	'ㅍ': 'v',
-	'ㅛ': 'y',
-	'ㅕ': 'u',
-	'ㅑ': 'i',
-	'ㅐ': 'o', 'ㅒ': 'O',
-	'ㅔ': 'p', 'ㅖ': 'P',
-	'ㅗ': 'h',
-	'ㅓ': 'j',
-	'ㅏ': 'k',
-	'ㅣ': 'l',
-	'ㅠ': 'b',
-	'ㅜ': 'n',
-	'ㅡ': 'm',
+var korean2SetToASCII = map[rune]string{
+	// Compatibility Jamo including compound consonants/vowels (U+3131..U+3163)
+	'ㄱ': "r", 'ㄲ': "R", 'ㄳ': "rt",
+	'ㄴ': "s", 'ㄵ': "sw", 'ㄶ': "sg",
+	'ㄷ': "e", 'ㄸ': "E",
+	'ㄹ': "f", 'ㄺ': "fr", 'ㄻ': "fa", 'ㄼ': "fq", 'ㄽ': "ft", 'ㄾ': "fx", 'ㄿ': "fv", 'ㅀ': "fg",
+	'ㅁ': "a",
+	'ㅂ': "q", 'ㅃ': "Q", 'ㅄ': "qt",
+	'ㅅ': "t", 'ㅆ': "T",
+	'ㅇ': "d",
+	'ㅈ': "w", 'ㅉ': "W",
+	'ㅊ': "c",
+	'ㅋ': "z",
+	'ㅌ': "x",
+	'ㅍ': "v",
+	'ㅎ': "g",
+	'ㅏ': "k", 'ㅐ': "o", 'ㅑ': "i", 'ㅒ': "O",
+	'ㅓ': "j", 'ㅔ': "p", 'ㅕ': "u", 'ㅖ': "P",
+	'ㅗ': "h", 'ㅘ': "hk", 'ㅙ': "ho", 'ㅚ': "hl", 'ㅛ': "y",
+	'ㅜ': "n", 'ㅝ': "nj", 'ㅞ': "np", 'ㅟ': "nl", 'ㅠ': "b",
+	'ㅡ': "m", 'ㅢ': "ml", 'ㅣ': "l",
 	// Hangul Jamo (macOS NFD / composition jamo)
-	'\u1107': 'q', '\u1108': 'Q',
-	'\u110c': 'w', '\u110d': 'W',
-	'\u1103': 'e', '\u1104': 'E',
-	'\u1100': 'r', '\u1101': 'R',
-	'\u1109': 't', '\u110a': 'T',
-	'\u1106': 'a',
-	'\u1102': 's',
-	'\u110b': 'd',
-	'\u1105': 'f',
-	'\u1112': 'g',
-	'\u110f': 'z',
-	'\u1110': 'x',
-	'\u110e': 'c',
-	'\u1111': 'v',
-	'\u116d': 'y',
-	'\u1167': 'u',
-	'\u1163': 'i',
-	'\u1162': 'o', '\u1164': 'O',
-	'\u1166': 'p', '\u1168': 'P',
-	'\u1169': 'h',
-	'\u1165': 'j',
-	'\u1161': 'k',
-	'\u1175': 'l',
-	'\u1172': 'b',
-	'\u116e': 'n',
-	'\u1173': 'm',
+	'\u1100': "r", '\u1101': "R", '\u1102': "s", '\u1103': "e", '\u1104': "E",
+	'\u1105': "f", '\u1106': "a", '\u1107': "q", '\u1108': "Q", '\u1109': "t",
+	'\u110a': "T", '\u110b': "d", '\u110c': "w", '\u110d': "W", '\u110e': "c",
+	'\u110f': "z", '\u1110': "x", '\u1111': "v", '\u1112': "g",
+	'\u1161': "k", '\u1162': "o", '\u1163': "i", '\u1164': "O", '\u1165': "j",
+	'\u1166': "p", '\u1167': "u", '\u1168': "P", '\u1169': "h", '\u116a': "hk",
+	'\u116b': "ho", '\u116c': "hl", '\u116d': "y", '\u116e': "n", '\u116f': "nj",
+	'\u1170': "np", '\u1171': "nl", '\u1172': "b", '\u1173': "m", '\u1174': "ml",
+	'\u1175': "l",
+	'\u11a8': "r", '\u11a9': "R", '\u11aa': "rt", '\u11ab': "s", '\u11ac': "sw",
+	'\u11ad': "sg", '\u11ae': "e", '\u11af': "f", '\u11b0': "fr", '\u11b1': "fa",
+	'\u11b2': "fq", '\u11b3': "ft", '\u11b4': "fx", '\u11b5': "fv", '\u11b6': "fg",
+	'\u11b7': "a", '\u11b8': "q", '\u11b9': "qt", '\u11ba': "t", '\u11bb': "T",
+	'\u11bc': "d", '\u11bd': "w", '\u11be': "c", '\u11bf': "z", '\u11c0': "x",
+	'\u11c1': "v", '\u11c2': "g",
 }
 
 const (
@@ -117,38 +99,87 @@ const (
 	hangulJongCount    = 28
 )
 
-// hangulChoseongToASCII maps standard 2-bulsik choseong index (0..18) to ASCII key.
-var hangulChoseongToASCII = [19]rune{
-	'r', 'R', 's', 'e', 'E', 'f', 'a', 'q', 'Q', 't',
-	'T', 'd', 'w', 'W', 'c', 'z', 'x', 'v', 'g',
-}
+var (
+	hangulChoseongKeys = [19]string{
+		"r", "R", "s", "e", "E", "f", "a", "q", "Q", "t",
+		"T", "d", "w", "W", "c", "z", "x", "v", "g",
+	}
+	hangulJungseongKeys = [21]string{
+		"k", "o", "i", "O", "j", "p", "u", "P", "h", "hk", "ho",
+		"hl", "y", "n", "nj", "np", "nl", "b", "m", "ml", "l",
+	}
+	hangulJongseongKeys = [28]string{
+		"", "r", "R", "rt", "s", "sw", "sg", "e", "f", "fr", "fa", "fq", "ft", "fx", "fv", "fg",
+		"a", "q", "qt", "t", "T", "d", "w", "c", "z", "x", "v", "g",
+	}
+)
 
-// NormalizeRune converts Korean 2-bulsik jamo, precomposed Hangul syllables
-// (via leading choseong fallback), and fullwidth ASCII characters to ASCII equivalents.
-func NormalizeRune(r rune) rune {
-	if mapped, ok := korean2SetToASCII[r]; ok {
-		return mapped
+// NormalizeShortcutRunes decomposes Korean 2-bulsik jamo, compound jamo, precomposed Hangul
+// syllables (U+AC00..U+D7A3), and fullwidth ASCII characters into one or more ASCII key runes
+// without touching OS-level IME state.
+func NormalizeShortcutRunes(r rune) []rune {
+	if r == 0 {
+		return nil
 	}
-	// Precomposed Hangul syllables (U+AC00..U+D7A3): fall back to leading choseong key.
-	if r >= hangulSyllableBase && r <= hangulSyllableEnd {
-		sIdx := int(r - hangulSyllableBase)
-		choIdx := sIdx / (hangulJungCount * hangulJongCount)
-		if choIdx >= 0 && choIdx < len(hangulChoseongToASCII) {
-			return hangulChoseongToASCII[choIdx]
-		}
+	if seq, ok := korean2SetToASCII[r]; ok {
+		return []rune(seq)
 	}
-	// Fullwidth ASCII variants (U+FF01..U+FF5E)
+	if r == '\u3000' {
+		return []rune{' '}
+	}
 	if r >= 0xFF01 && r <= 0xFF5E {
-		return r - 0xFEE0
+		return []rune{r - 0xFEE0}
 	}
-	return r
+	if r >= hangulSyllableBase && r <= hangulSyllableEnd {
+		idx := int(r - hangulSyllableBase)
+		cho := idx / (hangulJungCount * hangulJongCount)
+		jung := (idx % (hangulJungCount * hangulJongCount)) / hangulJongCount
+		jong := idx % hangulJongCount
+		return []rune(hangulChoseongKeys[cho] + hangulJungseongKeys[jung] + hangulJongseongKeys[jong])
+	}
+	return []rune{r}
 }
 
-// MapKey translates a tcell.EventKey into a logical KeyResult.
-func MapKey(ev *tcell.EventKey) KeyResult {
+// NormalizeRune returns the leading normalized ASCII rune for r.
+// For compound jamo or precomposed Hangul syllables, prefer NormalizeShortcutRunes.
+func NormalizeRune(r rune) rune {
+	runes := NormalizeShortcutRunes(r)
+	if len(runes) == 0 {
+		return 0
+	}
+	return runes[0]
+}
+
+// MapKeySequence translates a tcell.EventKey into one or more ordered logical KeyResults.
+// Precomposed Hangul syllables (e.g. '뵤' -> ['q', 'y']) expand into sequential actions.
+func MapKeySequence(ev *tcell.EventKey) []KeyResult {
 	if ev == nil {
+		return []KeyResult{{Action: ActionNone}}
+	}
+	if ev.Key() == tcell.KeyRune {
+		runes := NormalizeShortcutRunes(ev.Rune())
+		if len(runes) == 0 {
+			return []KeyResult{{Action: ActionNone}}
+		}
+		out := make([]KeyResult, 0, len(runes))
+		for _, r := range runes {
+			out = append(out, mapNormalizedRune(r))
+		}
+		return out
+	}
+	return []KeyResult{mapNonRuneKey(ev)}
+}
+
+// MapKey translates a tcell.EventKey into a single logical KeyResult.
+func MapKey(ev *tcell.EventKey) KeyResult {
+	seq := MapKeySequence(ev)
+	if len(seq) == 0 {
 		return KeyResult{Action: ActionNone}
 	}
+	return seq[0]
+}
+
+func mapNonRuneKey(ev *tcell.EventKey) KeyResult {
 	hasShift := (ev.Modifiers() & tcell.ModShift) != 0
 	hasCtrl := (ev.Modifiers() & tcell.ModCtrl) != 0
 
@@ -190,9 +221,6 @@ func MapKey(ev *tcell.EventKey) KeyResult {
 		return KeyResult{Action: ActionMoveRight}
 	case tcell.KeyF1:
 		return KeyResult{Action: ActionHelp}
-	case tcell.KeyRune:
-		r := NormalizeRune(ev.Rune())
-		return mapNormalizedRune(r)
 	default:
 		return KeyResult{Action: ActionNone}
 	}
