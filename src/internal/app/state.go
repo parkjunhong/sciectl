@@ -346,6 +346,14 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 	sm := s.sudoModal
 	sm.MaskedLength = len(s.sudoPassword)
 
+	cm := s.confirmModal
+	if len(s.confirmModal.Lines) > 0 {
+		cm.Lines = append([]string(nil), s.confirmModal.Lines...)
+	}
+	if len(s.confirmModal.Toggles) > 0 {
+		cm.Toggles = append([]ui.ConfirmToggleOption(nil), s.confirmModal.Toggles...)
+	}
+
 	return &ui.ViewModel{
 		Version:         cfg.Version,
 		Hostname:        cfg.Hostname,
@@ -385,7 +393,7 @@ func (s *State) BuildViewModel(cfg *config.RuntimeConfig, src *registry.Source) 
 		Maintenance:     s.maint,
 		ActiveModal:     s.activeModal,
 		TxModal:         s.txModal,
-		ConfirmModal:    s.confirmModal,
+		ConfirmModal:    cm,
 		ProgressModal:   pm,
 		SudoModal:       sm,
 	}

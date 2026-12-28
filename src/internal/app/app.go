@@ -261,6 +261,13 @@ func (a *App) handleMouse(ctx context.Context, ev *tcell.EventMouse) bool {
 			} else if btns&tcell.WheelDown != 0 {
 				a.scrollProgressModal(3)
 			}
+		} else if modal == ui.ModalConfirm {
+			btns := ev.Buttons()
+			if btns&tcell.WheelUp != 0 {
+				a.scrollConfirmModal(-2)
+			} else if btns&tcell.WheelDown != 0 {
+				a.scrollConfirmModal(2)
+			}
 		}
 		return false
 	}
@@ -632,18 +639,43 @@ func (a *App) handleModalAction(ctx context.Context, modal ui.ModalKind, action 
 
 	if modal == ui.ModalConfirm {
 		switch action {
+		case input.ActionMoveUp:
+			a.state.mu.Lock()
+			if len(a.state.confirmModal.Toggles) > 1 && a.state.confirmModal.FocusedToggle > 0 {
+				a.state.confirmModal.FocusedToggle--
+			} else if a.state.confirmModal.ScrollOffset > 0 {
+				a.state.confirmModal.ScrollOffset--
+			}
+			a.state.mu.Unlock()
+		case input.ActionMoveDown:
+			a.state.mu.Lock()
+			if len(a.state.confirmModal.Toggles) > 1 && a.state.confirmModal.FocusedToggle < len(a.state.confirmModal.Toggles)-1 {
+				a.state.confirmModal.FocusedToggle++
+			} else {
+				a.state.confirmModal.ScrollOffset++
+			}
+			a.state.mu.Unlock()
+		case input.ActionPageUp:
+			a.scrollConfirmModal(-5)
+		case input.ActionPageDown:
+			a.scrollConfirmModal(5)
 		case input.ActionToggleSelect:
 			a.state.mu.Lock()
-			if a.state.pendingKind == pendingComponentInstall && a.state.confirmModal.ToggleEnabled {
-				a.toggleComponentInstallScopeLocked()
-			} else if a.state.confirmModal.ToggleEnabled {
-				a.state.confirmModal.ToggleChecked = !a.state.confirmModal.ToggleChecked
-			}
+			a.toggleFocusedConfirmOptionLocked()
 			a.state.mu.Unlock()
 		case input.ActionToggleScope:
 			a.state.mu.Lock()
 			if a.state.pendingKind == pendingComponentInstall {
 				a.toggleComponentInstallScopeLocked()
+			}
+			a.state.mu.Unlock()
+		case input.ActionCycleSubFilter:
+			// [f] toggles --force inside component install & update confirm modals
+			a.state.mu.Lock()
+			if a.state.pendingKind == pendingComponentInstall {
+				a.toggleComponentInstallForceLocked()
+			} else if a.state.pendingKind == pendingInstalledUpdate {
+				a.toggleUpdateForceLocked()
 			}
 			a.state.mu.Unlock()
 		case input.ActionCancel:
@@ -661,6 +693,45 @@ func (a *App) handleModalAction(ctx context.Context, modal ui.ModalKind, action 
 	return false
 }
 
+func (a *App) scrollConfirmModal(delta int) {
+	a.state.mu.Lock()
+	defer a.state.mu.Unlock()
+	next := a.state.confirmModal.ScrollOffset + delta
+	if next < 0 {
+		next = 0
+	}
+	a.state.confirmModal.ScrollOffset = next
+}
+
+func (a *App) toggleFocusedConfirmOptionLocked() {
+	toggles := a.state.confirmModal.Toggles
+	if len(toggles) > 0 {
+		idx := a.state.confirmModal.FocusedToggle
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(toggles) {
+			idx = len(toggles) - 1
+		}
+		switch toggles[idx].Key {
+		case "scope":
+			a.toggleComponentInstallScopeLocked()
+		case "force":
+			if a.state.pendingKind == pendingInstalledUpdate {
+				a.toggleUpdateForceLocked()
+			} else {
+				a.toggleComponentInstallForceLocked()
+			}
+		default:
+			a.state.confirmModal.Toggles[idx].Checked = !a.state.confirmModal.Toggles[idx].Checked
+		}
+		return
+	}
+	if a.state.confirmModal.ToggleEnabled {
+		a.state.confirmModal.ToggleChecked = !a.state.confirmModal.ToggleChecked
+	}
+}
+
 func (a *App) toggleComponentInstallScopeLocked() {
 	if a.state.txModal.TargetScope == "global" {
 		a.state.txModal.TargetScope = "local"
@@ -670,23 +741,78 @@ func (a *App) toggleComponentInstallScopeLocked() {
 	a.applyComponentConfirmModalLocked()
 }
 
+func (a *App) toggleComponentInstallForceLocked() {
+	a.state.txModal.ForceOverwrite = !a.state.txModal.ForceOverwrite
+	a.applyComponentConfirmModalLocked()
+}
+
+func (a *App) toggleUpdateForceLocked() {
+	a.state.txModal.ForceOverwrite = !a.state.txModal.ForceOverwrite
+	a.applyUpdateConfirmModalLocked(a.state.pendingRecs)
+}
+
+func (a *App) applyUpdateConfirmModalLocked(recs []manifest.InstalledRecord) {
+	lines := make([]string, 0, len(recs)+3)
+	lines = append(lines,
+		fmt.Sprintf("다음 %d개 설치 항목을 도구 내부 대화창에서 최신 버전으로 업데이트합니다:", len(recs)),
+		fmt.Sprintf("옵션 : Force = %v", a.state.txModal.ForceOverwrite),
+		"",
+	)
+	for _, r := range recs {
+		lines = append(lines, fmt.Sprintf(" - [%s] %s (%s, %s)", r.RecType, r.RecID, r.Scope, r.Version))
+	}
+	scroll := a.state.confirmModal.ScrollOffset
+	a.state.confirmModal = ui.ConfirmModalState{
+		Title:        "업데이트 최종 확인",
+		Lines:        lines,
+		ScrollOffset: scroll,
+		Toggles: []ui.ConfirmToggleOption{
+			{
+				Key:     "force",
+				Checked: a.state.txModal.ForceOverwrite,
+				Label:   fmt.Sprintf("강제 덮어쓰기 (--force) [현재: %v]", a.state.txModal.ForceOverwrite),
+				Hint:    "버전이 동일하거나 낮아도 강제로 다시 설치합니다. ([Space/f] 전환)",
+			},
+		},
+	}
+}
+
 func (a *App) applyComponentConfirmModalLocked() {
 	scope := a.state.txModal.TargetScope
 	if scope != "global" {
 		scope = "local"
 	}
+	force := a.state.txModal.ForceOverwrite
 	var lines []string
 	if a.state.pendingPlan != nil {
 		lines = formatSummaryLines(a.state.pendingPlan, a.state.txModal)
 	}
+	focused := a.state.confirmModal.FocusedToggle
+	if focused < 0 || focused > 1 {
+		focused = 0
+	}
+	scroll := a.state.confirmModal.ScrollOffset
 	a.state.confirmModal = ui.ConfirmModalState{
-		Title:               "컴포넌트 설치 최종 확인",
-		Lines:               lines,
-		ToggleEnabled:       true,
-		ToggleChecked:       scope == "global",
-		ToggleIsDestructive: false,
-		ToggleLabel:         fmt.Sprintf("전역 설치 (--target global: /usr/local/bin) [현재: %s]", scope),
-		ToggleHint:          "체크 해제 시 local(~/.local/bin)에 설치합니다. ([Space/t] 전환)",
+		Title:         "컴포넌트 설치 최종 확인",
+		Lines:         lines,
+		ToggleEnabled: true,
+		ToggleChecked: scope == "global",
+		FocusedToggle: focused,
+		ScrollOffset:  scroll,
+		Toggles: []ui.ConfirmToggleOption{
+			{
+				Key:     "scope",
+				Checked: scope == "global",
+				Label:   fmt.Sprintf("전역 설치 (--target global: /usr/local/bin) [현재: %s]", scope),
+				Hint:    "체크 해제 시 local(~/.local/bin)에 설치합니다. ([t] 또는 [Space])",
+			},
+			{
+				Key:     "force",
+				Checked: force,
+				Label:   fmt.Sprintf("강제 덮어쓰기 (--force) [현재: %v]", force),
+				Hint:    "기존 설치된 도구/자동완성을 확인 없이 덮어씁니다. ([f] 또는 [Space])",
+			},
+		},
 	}
 }
 
@@ -890,15 +1016,11 @@ func (a *App) handleInstalledAction(ctx context.Context, action input.Action) {
 			a.setStatus("업데이트할 항목이 없습니다.")
 			return
 		}
-		lines := make([]string, 0, len(recs)+2)
-		lines = append(lines, fmt.Sprintf("다음 %d개 설치 항목을 도구 내부 대화창에서 최신 버전으로 업데이트합니다:", len(recs)), "")
-		for _, r := range recs {
-			lines = append(lines, fmt.Sprintf(" - [%s] %s (%s, %s)", r.RecType, r.RecID, r.Scope, r.Version))
-		}
 		a.state.mu.Lock()
 		a.state.pendingKind = pendingInstalledUpdate
 		a.state.pendingRecs = recs
-		a.state.confirmModal = ui.ConfirmModalState{Title: "업데이트 최종 확인", Lines: lines}
+		a.state.confirmModal = ui.ConfirmModalState{}
+		a.applyUpdateConfirmModalLocked(recs)
 		a.state.activeModal = ui.ModalConfirm
 		a.state.mu.Unlock()
 	case input.ActionDelete:
@@ -1080,6 +1202,7 @@ func (a *App) handleComponentsAction(ctx context.Context, action input.Action) {
 		a.state.mu.Lock()
 		a.state.pendingKind = pendingComponentInstall
 		a.state.pendingPlan = plan
+		a.state.confirmModal = ui.ConfirmModalState{}
 		a.applyComponentConfirmModalLocked()
 		a.state.activeModal = ui.ModalConfirm
 		a.state.mu.Unlock()

@@ -842,6 +842,32 @@ func TestAppComponentScopeToggleAndHangulSyllableQuit(t *testing.T) {
 			strings.Contains(strings.Join(application.state.confirmModal.Lines, "\n"), "설치경로 : global")
 	})
 
+	// Toggle --force ON via [f], then move focus down to Force toggle and toggle OFF via [Space].
+	sim.InjectKey(tcell.KeyRune, 'f', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "confirm modal toggles force ON via f", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.txModal.ForceOverwrite &&
+			len(application.state.confirmModal.Toggles) == 2 &&
+			application.state.confirmModal.Toggles[1].Checked &&
+			strings.Contains(strings.Join(application.state.confirmModal.Lines, "\n"), "Force : true")
+	})
+
+	sim.InjectKey(tcell.KeyDown, 0, tcell.ModNone)
+	waitUntil(t, 1*time.Second, "focus moves to force toggle", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return application.state.confirmModal.FocusedToggle == 1
+	})
+	sim.InjectKey(tcell.KeyRune, ' ', tcell.ModNone)
+	waitUntil(t, 1*time.Second, "focused force toggle turned OFF via Space", func() bool {
+		application.state.mu.RLock()
+		defer application.state.mu.RUnlock()
+		return !application.state.txModal.ForceOverwrite &&
+			!application.state.confirmModal.Toggles[1].Checked &&
+			strings.Contains(strings.Join(application.state.confirmModal.Lines, "\n"), "Force : false")
+	})
+
 	sim.InjectKey(tcell.KeyEscape, 0, tcell.ModNone)
 	waitUntil(t, 1*time.Second, "confirm modal closed", func() bool {
 		application.state.mu.RLock()

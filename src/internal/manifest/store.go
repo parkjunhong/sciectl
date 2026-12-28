@@ -139,11 +139,21 @@ func MergeTrackedItems(sep string, groups ...string) string {
 	return strings.Join(merged, sep)
 }
 
+func canWriteOrCreateDir(dir string) bool {
+	if isWritableDir(dir) {
+		return true
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false
+	}
+	return isWritableDir(dir)
+}
+
 // SaveTool atomically writes <cmd>.meta preserving INSTALLED_AT and prior source fields when omitted.
 func (s *Store) SaveTool(ctx context.Context, meta ToolMeta) error {
 	metaDir := s.ToolsDir(meta.TargetScope)
 	metaFile := filepath.Join(metaDir, meta.CmdName+".meta")
-	useSudo := meta.TargetScope == "global"
+	useSudo := meta.TargetScope == "global" && !canWriteOrCreateDir(metaDir)
 	now := NowISO()
 	prev := ParseMetaFile(metaFile)
 

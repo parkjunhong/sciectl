@@ -77,7 +77,7 @@ func TestInstallAndRemoveScriptToolEndToEnd(t *testing.T) {
 	eng.Stdout = &buf
 	eng.Stderr = &buf
 
-	ctx := context.Background()
+	ctx := manifest.WithNonInteractiveSudo(context.Background())
 	if err := eng.InstallTool(ctx, "utils/demo-cli", "local", true, true); err != nil {
 		t.Fatalf("InstallTool failed: %v", err)
 	}
@@ -239,7 +239,7 @@ echo ok
 	eng := NewEngine(cfg, src, store, rel, notices)
 	eng.Stdout = &buf
 	eng.Stderr = &buf
-	ctx := context.Background()
+	ctx := manifest.WithNonInteractiveSudo(context.Background())
 
 	// 1. Install persists PURGE_* fields into .meta
 	if err := eng.InstallTool(ctx, "net/sshctl-test", "local", true, true); err != nil {
@@ -336,7 +336,7 @@ func TestToolPurgeFailureContinuesRemovalAndReportsRemaining(t *testing.T) {
 	eng := NewEngine(cfg, src, store, rel, notices)
 	eng.Stdout = &buf
 	eng.Stderr = &buf
-	ctx := context.Background()
+	ctx := manifest.WithNonInteractiveSudo(context.Background())
 
 	if err := eng.InstallTool(ctx, "net/failtool", "local", true, true); err != nil {
 		t.Fatal(err)
@@ -393,7 +393,7 @@ func TestToolPurgeSkippedWhenInstalledInBothScopes(t *testing.T) {
 	notices := NewNoticeCollector()
 	defer notices.Cleanup()
 
-	ctx := context.Background()
+	ctx := manifest.WithNonInteractiveSudo(context.Background())
 	if err := store.SaveTool(ctx, manifest.ToolMeta{
 		ToolID:         "net/sharedtool",
 		CmdName:        "sharedtool",
@@ -422,5 +422,121 @@ func TestToolPurgeSkippedWhenInstalledInBothScopes(t *testing.T) {
 	}
 	if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
 		t.Fatalf("dry-run must not invoke purge")
+	}
+}
+
+func TestGlobalSecurePathSymlinkAndRemoval(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	globalBin := filepath.Join(tmp, "usr-local-bin")
+	usrBin := filepath.Join(tmp, "usr-bin")
+	if err := os.MkdirAll(filepath.Join(repo, "utils/demo-cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "env/catalogs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "env/catalogs/catalogs.ini"), []byte("[demo]\ntitle=Demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(globalBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(usrBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/usr/bin/env bash\nreadonly SCRIPT_FILE_VERSION=\"2026.12.28.1\"\necho ok\n"
+	if err := os.WriteFile(filepath.Join(repo, "utils/demo-cli/demo-cli"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.RuntimeConfig{
+		BinaryName:     "sciectl",
+		SourceMode:     config.SourceLocal,
+		RepoDir:        repo,
+		HomeDir:        tmp,
+		BashEnvFile:    filepath.Join(tmp, ".bashrc"),
+		XDGStateHome:   filepath.Join(tmp, "state"),
+		GlobalStateDir: filepath.Join(tmp, "global-state"),
+		XDGDataHome:    filepath.Join(tmp, "data"),
+		TargetOS:       "linux",
+	}
+	src := registry.NewSource(cfg)
+	store := manifest.NewStore(cfg)
+	notices := NewNoticeCollector()
+	defer notices.Cleanup()
+
+	var buf bytes.Buffer
+	eng := NewEngine(cfg, src, store, release.NewClient(src), notices)
+	eng.Stdout = &buf
+	eng.Stderr = &buf
+	eng.globalBinDir = globalBin
+	eng.securePathLinkDir = usrBin
+
+	// 1. RHEL-style secure_path (missing globalBin): symlink MUST be created and tracked in EXTRA_FILES.
+	eng.securePathResolver = func(context.Context) (string, bool) {
+		return "/sbin:/bin:/usr/sbin:/usr/bin", true
+	}
+	ctx := manifest.WithNonInteractiveSudo(context.Background())
+	if err := eng.InstallTool(ctx, "utils/demo-cli", "global", true, true); err != nil {
+		t.Fatalf("InstallTool global failed: %v", err)
+	}
+
+	linkPath := filepath.Join(usrBin, "demo-cli")
+	destBin := filepath.Join(globalBin, "demo-cli")
+	target, err := os.Readlink(linkPath)
+	if err != nil {
+		t.Fatalf("expected symlink at %s, got err=%v", linkPath, err)
+	}
+	if target != destBin {
+		t.Fatalf("expected symlink target %s, got %s", destBin, target)
+	}
+
+	metaFile := filepath.Join(store.ToolsDir("global"), "demo-cli.meta")
+	fields := manifest.ParseMetaFile(metaFile)
+	if !strings.Contains(fields["EXTRA_FILES"], linkPath) {
+		t.Fatalf("expected EXTRA_FILES to track %s, got %q", linkPath, fields["EXTRA_FILES"])
+	}
+
+	// Removing the tool must also remove the tracked /usr/bin symlink.
+	recs := store.ListInstalled("global")
+	if err := eng.RemoveRecordsWithOptions(ctx, recs, RemoveOptions{}); err != nil {
+		t.Fatalf("RemoveRecordsWithOptions failed: %v", err)
+	}
+	if _, err := os.Lstat(linkPath); !os.IsNotExist(err) {
+		t.Fatalf("expected tracked symlink removed on uninstall, err=%v", err)
+	}
+
+	// 2. Ubuntu-style secure_path (already includes globalBin): symlink must NOT be created.
+	eng.securePathResolver = func(context.Context) (string, bool) {
+		return "/usr/local/sbin:" + globalBin + ":/usr/sbin:/usr/bin:/sbin:/bin", true
+	}
+	if err := eng.InstallTool(ctx, "utils/demo-cli", "global", true, true); err != nil {
+		t.Fatalf("InstallTool global (Ubuntu secure_path) failed: %v", err)
+	}
+	if _, err := os.Lstat(linkPath); !os.IsNotExist(err) {
+		t.Fatalf("expected NO symlink when secure_path already includes globalBin, err=%v", err)
+	}
+
+	// 3. Existing regular file in usrBin must NEVER be overwritten.
+	if err := os.WriteFile(linkPath, []byte("system-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eng.securePathResolver = func(context.Context) (string, bool) {
+		return "/sbin:/bin:/usr/sbin:/usr/bin", true
+	}
+	if err := eng.InstallTool(ctx, "utils/demo-cli", "global", true, true); err != nil {
+		t.Fatalf("InstallTool global with existing file failed: %v", err)
+	}
+	raw, err := os.ReadFile(linkPath)
+	if err != nil || string(raw) != "system-binary" {
+		t.Fatalf("expected existing file preserved untouched, got %q (err=%v)", string(raw), err)
+	}
+
+	// 4. Verify parseSudoersSecurePath helper.
+	sample := "# comment\nDefaults    secure_path = /sbin:/bin:/usr/sbin:/usr/bin\n"
+	sp, ok := parseSudoersSecurePath(sample)
+	if !ok || sp != "/sbin:/bin:/usr/sbin:/usr/bin" {
+		t.Fatalf("unexpected parseSudoersSecurePath result: ok=%v sp=%q", ok, sp)
 	}
 }
